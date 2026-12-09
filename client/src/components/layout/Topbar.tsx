@@ -49,8 +49,11 @@ const Topbar: React.FC<TopbarProps> = ({ sidebarOpen, setSidebarOpen }) => {
   const defaultAvatar = `https://ui-avatars.com/api/?name=${encodeURIComponent(userName)}&background=random&color=random`;
   const userAvatar = avatar || defaultAvatar;
 
+  const lastNotifFetchRef = useRef<number>(0);
+
   const fetchNotifications = useCallback(async () => {
     try {
+      lastNotifFetchRef.current = Date.now();
       const res = await axiosClient.get('/notifications');
       if (res.data?.notifications) {
         setNotifications(res.data.notifications);
@@ -62,11 +65,18 @@ const Topbar: React.FC<TopbarProps> = ({ sidebarOpen, setSidebarOpen }) => {
 
   useEffect(() => {
     if (user) {
-      const initialFetch = setTimeout(fetchNotifications, 0);
-      const interval = setInterval(fetchNotifications, 60000);
+      const initialFetch = setTimeout(() => { if (!document.hidden) void fetchNotifications(); }, 0);
+      const interval = setInterval(() => { if (!document.hidden) void fetchNotifications(); }, 180000);
+      const handleVisibilityChange = () => {
+        if (!document.hidden && Date.now() - lastNotifFetchRef.current >= 60000) {
+          void fetchNotifications();
+        }
+      };
+      document.addEventListener('visibilitychange', handleVisibilityChange);
       return () => {
         clearTimeout(initialFetch);
         clearInterval(interval);
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
       };
     }
   }, [user, fetchNotifications]);

@@ -3,6 +3,7 @@ import { env } from '../../config/env';
 import { supabaseService } from '../../config/supabase';
 import { DriverTrackingService } from './driver-tracking.service';
 import { driverTrackingMetrics } from './driver-tracking.metrics';
+import { invalidateNotificationsCache } from '../notifications/notifications.routes';
 
 const notifyAdmins = async (title: string, description: string, type: 'info' | 'warning' = 'warning') => {
   const { data: admins } = await supabaseService
@@ -21,6 +22,7 @@ const notifyAdmins = async (title: string, description: string, type: 'info' | '
         created_at: new Date().toISOString(),
       })),
     );
+    invalidateNotificationsCache();
   }
 
   if (env.SLACK_WEBHOOK_URL) {
@@ -41,19 +43,21 @@ export const initDriverTrackingScheduler = () => {
     }
   });
 
-  cron.schedule('*/15 * * * *', async () => {
+  // Check alert thresholds hourly using in-memory metrics + env (avoids 288 redundant DB count scans/day)
+  cron.schedule('0 * * * *', async () => {
     try {
-      const health = await DriverTrackingService.getHealthMetrics();
       const counters = driverTrackingMetrics.snapshot();
+      const egressPercent = env.DRIVER_MAP_EGRESS_PERCENT;
+      const fallbackRecommended = new Date().getDate() < 20 && egressPercent >= 80;
 
-      if (health.egressPercent >= 70) {
+      if (egressPercent >= 70) {
         await notifyAdmins(
           'Driver map egress warning',
-          `Supabase egress đang ở ${health.egressPercent}%. Nếu vượt 80% trước ngày 20, tắt DRIVER_MAP_REALTIME_ENABLED để chuyển polling 20s.`,
+          `Supabase egress đang ở ${egressPercent}%. Nếu vượt 80% trước ngày 20, tắt DRIVER_MAP_REALTIME_ENABLED để chuyển polling 20s.`,
         );
       }
 
-      if (health.fallbackRecommended) {
+      if (fallbackRecommended) {
         await notifyAdmins(
           'Driver map realtime fallback recommended',
           'Egress đã vượt 80% trước ngày 20. Hãy đặt DRIVER_MAP_REALTIME_ENABLED=false để chuyển admin map sang polling 20s.',

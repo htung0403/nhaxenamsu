@@ -6,7 +6,23 @@ import { errorResponse } from '../utils/response';
 import { UserPayload, Role } from '../types';
 
 const profileCache = new Map<string, { profile: any; timestamp: number }>();
+const userRoleKeysCache = new Map<string, { keys: string[]; timestamp: number }>();
+let lockScheduleCache: { schedules: LockScheduleItem[]; timestamp: number } | null = null;
 const CACHE_TTL = 5 * 60 * 1000;
+
+export const invalidateLockScheduleCache = () => {
+  lockScheduleCache = null;
+};
+
+export const invalidateAuthUserCache = (userId?: string) => {
+  if (userId) {
+    profileCache.delete(userId);
+    userRoleKeysCache.delete(userId);
+  } else {
+    profileCache.clear();
+    userRoleKeysCache.clear();
+  }
+};
 
 type LockScheduleItem = {
   role_key: string;
@@ -92,6 +108,12 @@ const getScheduleRoleAliases = (roleKey: string): string[] => {
 };
 
 const getUserRoleKeys = async (userId: string, fallbackRole: Role): Promise<string[]> => {
+  const now = Date.now();
+  const cached = userRoleKeysCache.get(userId);
+  if (cached && now - cached.timestamp < CACHE_TTL) {
+    return cached.keys.length > 0 ? cached.keys : [fallbackRole];
+  }
+
   const { data, error } = await supabaseService
     .from('app_user_roles')
     .select('app_roles!inner(role_key, is_active)')
@@ -100,16 +122,24 @@ const getUserRoleKeys = async (userId: string, fallbackRole: Role): Promise<stri
 
   if (error) return [fallbackRole];
 
-  const assignedKeys = (data || [])
-    .map((row: any) => row.app_roles?.role_key)
-    .filter(Boolean);
+  const assignedKeys = Array.from(
+    new Set(
+      (data || [])
+        .map((row: any) => row.app_roles?.role_key)
+        .filter(Boolean) as string[]
+    )
+  );
 
-  if (assignedKeys.length > 0) return Array.from(new Set(assignedKeys));
+  userRoleKeysCache.set(userId, { keys: assignedKeys, timestamp: now });
+  if (assignedKeys.length > 0) return assignedKeys;
   return [fallbackRole];
 };
 
-const shouldDenyByLockSchedule = async (userId: string, profileRole: Role): Promise<boolean> => {
-  if (profileRole === 'admin') return false;
+const getLockSchedules = async (): Promise<LockScheduleItem[]> => {
+  const now = Date.now();
+  if (lockScheduleCache && now - lockScheduleCache.timestamp < CACHE_TTL) {
+    return lockScheduleCache.schedules;
+  }
 
   const { data, error } = await supabaseService
     .from('general_settings')
@@ -118,17 +148,27 @@ const shouldDenyByLockSchedule = async (userId: string, profileRole: Role): Prom
     .limit(1)
     .maybeSingle();
 
-  if (error || !data?.setting_value) return false;
+  if (error) return [];
 
-  const rawValue = data.setting_value;
-  let parsedValue: any;
-  try {
-    parsedValue = typeof rawValue === 'string' ? JSON.parse(rawValue) : rawValue;
-  } catch {
-    return false;
+  let schedules: LockScheduleItem[] = [];
+  if (data?.setting_value) {
+    const rawValue = data.setting_value;
+    try {
+      const parsedValue = typeof rawValue === 'string' ? JSON.parse(rawValue) : rawValue;
+      schedules = Array.isArray(parsedValue?.schedules) ? parsedValue.schedules : [];
+    } catch {
+      schedules = [];
+    }
   }
 
-  const schedules = Array.isArray(parsedValue?.schedules) ? parsedValue.schedules : [];
+  lockScheduleCache = { schedules, timestamp: now };
+  return schedules;
+};
+
+const shouldDenyByLockSchedule = async (userId: string, profileRole: Role): Promise<boolean> => {
+  if (profileRole === 'admin') return false;
+
+  const schedules = await getLockSchedules();
   if (!schedules.length) return false;
 
   const roleKeys = await getUserRoleKeys(userId, profileRole);

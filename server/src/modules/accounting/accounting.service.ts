@@ -118,7 +118,12 @@ export class AccountingService {
   }
 
   static async getVehicleDebts(customerType: VehicleDebtCustomerType): Promise<VehicleDebtRow[]> {
-    const { data, error } = await supabaseService
+    const customerSelect =
+      customerType === 'loyal'
+        ? 'customers!import_orders_customer_id_fkey!inner(id, name, phone, address, is_loyal)'
+        : 'customers!import_orders_customer_id_fkey(id, name, phone, address, is_loyal)';
+
+    let query = supabaseService
       .from('delivery_vehicles')
       .select(`
         id,
@@ -148,7 +153,7 @@ export class AccountingService {
             receiver_name,
             receiver_phone,
             sender_name,
-            customers!import_orders_customer_id_fkey(id, name, phone, address, is_loyal)
+            ${customerSelect}
           )
         )
       `)
@@ -156,6 +161,12 @@ export class AccountingService {
       .range(0, 9999)
       .order('delivery_date', { ascending: false })
       .order('assigned_at', { ascending: false });
+
+    if (customerType === 'loyal') {
+      query = query.eq('delivery_orders.import_orders.customers.is_loyal', true);
+    }
+
+    const { data, error } = await query;
 
     if (error) throw error;
 
@@ -418,7 +429,12 @@ export class AccountingService {
   }
 
   static async getVehicleDebtPayments(customerType: VehicleDebtCustomerType): Promise<VehicleDebtPaymentRow[]> {
-    const { data, error } = await supabaseService
+    const customerSelect =
+      customerType === 'loyal'
+        ? 'customers!import_orders_customer_id_fkey!inner(id, name, is_loyal)'
+        : 'customers!import_orders_customer_id_fkey(id, name, is_loyal)';
+
+    let query = supabaseService
       .from('payment_collections')
       .select(`
         id,
@@ -440,7 +456,7 @@ export class AccountingService {
             order_code,
             customer_id,
             receiver_name,
-            customers!import_orders_customer_id_fkey(id, name, is_loyal)
+            ${customerSelect}
           )
         )
       `)
@@ -448,6 +464,12 @@ export class AccountingService {
       .ilike('notes', `%${VEHICLE_DEBT_PAYMENT_NOTE_PREFIX}%`)
       .order('collected_at', { ascending: false })
       .range(0, 9999);
+
+    if (customerType === 'loyal') {
+      query = query.eq('delivery_orders.import_orders.customers.is_loyal', true);
+    }
+
+    const { data, error } = await query;
 
     if (error) throw error;
 

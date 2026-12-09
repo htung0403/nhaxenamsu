@@ -2,6 +2,7 @@ import cron from 'node-cron';
 import { zaloService } from './zalo.service';
 import { supabaseService } from '../../config/supabase';
 import { logger } from '../../utils/logger';
+import { invalidateNotificationsCache } from './notifications.routes';
 
 /**
  * Normalizes phone numbers to Zalo format (+84...)
@@ -47,6 +48,7 @@ const createAdminNotification = async (
     }));
 
     await supabaseService.from('notifications').insert(notifications);
+    invalidateNotificationsCache();
     logger.info(`[ZaloScheduler] Admin notification created: ${title}`);
   } catch (err) {
     logger.error('[ZaloScheduler] Failed to create admin notification:', err);
@@ -89,7 +91,7 @@ let cachedSettings: Record<string, string> = {
   zalo_summary_time_sender: '17:00',
 };
 let lastCacheUpdate = 0;
-const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+const CACHE_TTL = 15 * 60 * 1000; // 15 minutes
 
 const updateSettingsCache = async () => {
   try {

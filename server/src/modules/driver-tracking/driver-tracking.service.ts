@@ -105,6 +105,24 @@ const normalizeLatestLocation = (row: LatestLocationRow) => {
   };
 };
 
+const DRIVER_CONTEXT_CACHE_TTL = 60_000;
+const driverContextCache = new Map<
+  string,
+  { vehicleId: string | null; currentDeliveryVehicleId: string | null; hasActiveAssignment: boolean; timestamp: number }
+>();
+const lastLocationCache = new Map<
+  string,
+  { latitude: number; longitude: number; recordedAtMs: number; status: DriverMapStatus }
+>();
+
+export const invalidateDriverTrackingContextCache = (driverId?: string) => {
+  if (driverId) {
+    driverContextCache.delete(driverId);
+  } else {
+    driverContextCache.clear();
+  }
+};
+
 export class DriverTrackingService {
   static async getActiveAssignment(driverId: string) {
     const { data, error } = await supabaseService
@@ -132,38 +150,67 @@ export class DriverTrackingService {
     return data;
   }
 
+  private static async getDriverTrackingContext(driverId: string) {
+    const now = Date.now();
+    const cached = driverContextCache.get(driverId);
+    if (cached && now - cached.timestamp < DRIVER_CONTEXT_CACHE_TTL) {
+      return cached;
+    }
+
+    const activeAssignment = await this.getActiveAssignment(driverId);
+    const driverVehicle = activeAssignment?.vehicle_id ? null : await this.getDriverVehicle(driverId);
+    const context = {
+      vehicleId: activeAssignment?.vehicle_id || driverVehicle?.id || null,
+      currentDeliveryVehicleId: activeAssignment?.id || null,
+      hasActiveAssignment: Boolean(activeAssignment),
+      timestamp: now,
+    };
+    driverContextCache.set(driverId, context);
+    return context;
+  }
+
   static async recordLocation(driverId: string, input: DriverLocationInput) {
     const recordedAt = input.recorded_at ? new Date(input.recorded_at) : new Date();
     if (Number.isNaN(recordedAt.getTime())) {
       throw new Error('recorded_at không hợp lệ');
     }
 
-    const { data: previous, error: previousError } = await supabaseService
-      .from('driver_locations_latest')
-      .select('latitude, longitude, recorded_at, status')
-      .eq('driver_id', driverId)
-      .maybeSingle();
+    const context = await this.getDriverTrackingContext(driverId);
+    const vehicleId = context.vehicleId;
+    const currentDeliveryVehicleId = context.currentDeliveryVehicleId;
+    const derivedStatus: DriverMapStatus = input.status || (context.hasActiveAssignment ? 'dang_giao' : 'online');
 
-    if (previousError) throw new Error(previousError.message);
+    let previous = lastLocationCache.get(driverId);
+    if (!previous) {
+      const { data: dbPrevious, error: previousError } = await supabaseService
+        .from('driver_locations_latest')
+        .select('latitude, longitude, recorded_at, status')
+        .eq('driver_id', driverId)
+        .maybeSingle();
 
-    const activeAssignment = await this.getActiveAssignment(driverId);
-    const driverVehicle = activeAssignment?.vehicle_id ? null : await this.getDriverVehicle(driverId);
-    const vehicleId = activeAssignment?.vehicle_id || driverVehicle?.id || null;
-    const currentDeliveryVehicleId = activeAssignment?.id || null;
-    const derivedStatus: DriverMapStatus = input.status || (activeAssignment ? 'dang_giao' : 'online');
+      if (previousError) throw new Error(previousError.message);
+      if (dbPrevious) {
+        previous = {
+          latitude: Number(dbPrevious.latitude),
+          longitude: Number(dbPrevious.longitude),
+          recordedAtMs: new Date(dbPrevious.recorded_at as string).getTime(),
+          status: dbPrevious.status as DriverMapStatus,
+        };
+        lastLocationCache.set(driverId, previous);
+      }
+    }
 
     if (previous) {
-      const secondsSinceLastWrite =
-        (recordedAt.getTime() - new Date(previous.recorded_at as string).getTime()) / 1000;
+      const secondsSinceLastWrite = (recordedAt.getTime() - previous.recordedAtMs) / 1000;
       const movedMeters = distanceMeters(
-        Number(previous.latitude),
-        Number(previous.longitude),
+        previous.latitude,
+        previous.longitude,
         input.latitude,
         input.longitude,
       );
       const statusChanged = previous.status !== derivedStatus;
 
-      // Business rule: 10s + distance gate protects Supabase writes, realtime egress, and history size.
+      // Business rule: interval + distance gate protects Supabase writes, realtime egress, and history size.
       if (
         !statusChanged &&
         secondsSinceLastWrite < env.DRIVER_LOCATION_MIN_INTERVAL_SECONDS &&
@@ -193,13 +240,18 @@ export class DriverTrackingService {
       updated_at: new Date().toISOString(),
     };
 
-    const { data: latest, error: latestError } = await supabaseService
+    const { error: latestError } = await supabaseService
       .from('driver_locations_latest')
-      .upsert(payload, { onConflict: 'driver_id' })
-      .select()
-      .single();
+      .upsert(payload, { onConflict: 'driver_id' });
 
     if (latestError) throw new Error(latestError.message);
+
+    lastLocationCache.set(driverId, {
+      latitude: input.latitude,
+      longitude: input.longitude,
+      recordedAtMs: recordedAt.getTime(),
+      status: derivedStatus,
+    });
 
     const { error: historyError } = await supabaseService.from('driver_location_history').insert({
       driver_id: driverId,
@@ -215,7 +267,7 @@ export class DriverTrackingService {
 
     if (historyError) throw new Error(historyError.message);
 
-    return { skipped: false, location: latest };
+    return { skipped: false, location: payload };
   }
 
   static async getLatestLocations() {

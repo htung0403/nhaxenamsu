@@ -121,6 +121,7 @@ const DriverMapPage: React.FC = () => {
     queryKey: ['driver-locations-latest'],
     queryFn: driverTrackingApi.getLatest,
     refetchInterval: configQuery.data?.realtimeEnabled ? false : configQuery.data?.pollingIntervalMs || 20_000,
+    refetchIntervalInBackground: false,
   });
 
   useEffect(() => {

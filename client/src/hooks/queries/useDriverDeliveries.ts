@@ -12,7 +12,9 @@ export function useMyDriverAssignments(enabled = true) {
     queryKey: driverDeliveryKeys.mine(),
     queryFn: driverDeliveriesApi.getMyAssignments,
     enabled,
-    refetchInterval: 30_000,
+    staleTime: 30_000,
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
   });
 }
 

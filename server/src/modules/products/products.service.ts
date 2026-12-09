@@ -1,8 +1,20 @@
 import { supabaseService } from '../../config/supabase';
 import { normalizeEntityNameKey } from '../../utils/normalizeEntityName';
 
+const PRODUCTS_CACHE_TTL = 3 * 60 * 1000;
+let productsCache: { data: any[]; timestamp: number } | null = null;
+
+export const invalidateProductsCache = () => {
+  productsCache = null;
+};
+
 export class ProductService {
   static async getAll() {
+    const now = Date.now();
+    if (productsCache && now - productsCache.timestamp < PRODUCTS_CACHE_TTL) {
+      return productsCache.data;
+    }
+
     const { data, error } = await supabaseService
       .from('products')
       .select('*')
@@ -10,7 +22,8 @@ export class ProductService {
       .order('name', { ascending: true });
 
     if (error) throw error;
-    return data;
+    productsCache = { data: data || [], timestamp: now };
+    return productsCache.data;
   }
 
   static async getById(id: string) {
@@ -55,6 +68,7 @@ export class ProductService {
         .single();
 
       if (error) throw error;
+      invalidateProductsCache();
       return data;
     }
 
@@ -65,6 +79,7 @@ export class ProductService {
       .single();
 
     if (error) throw error;
+    invalidateProductsCache();
     return data;
   }
 
@@ -77,6 +92,7 @@ export class ProductService {
       .single();
 
     if (error) throw error;
+    invalidateProductsCache();
     return data;
   }
 
@@ -89,5 +105,6 @@ export class ProductService {
     if (error) {
       throw error;
     }
+    invalidateProductsCache();
   }
 }

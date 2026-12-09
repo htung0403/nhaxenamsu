@@ -8,8 +8,8 @@ type TrackingState = {
   currentLocation: { latitude: number; longitude: number } | null;
 };
 
-const MIN_SEND_INTERVAL_MS = 10_000;
-const MIN_DISTANCE_METERS = 20;
+const MIN_SEND_INTERVAL_MS = 20_000;
+const MIN_DISTANCE_METERS = 35;
 
 const distanceMeters = (fromLat: number, fromLng: number, toLat: number, toLng: number) => {
   const earthRadiusMeters = 6_371_000;

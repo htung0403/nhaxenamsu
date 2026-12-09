@@ -1,4 +1,6 @@
 import { supabaseService } from '../../config/supabase';
+import { invalidateDriverTrackingContextCache } from '../driver-tracking/driver-tracking.service';
+import { invalidateVehiclesCache } from '../vehicles/vehicles.service';
 
 const DELIVERY_ASSIGNMENT_SELECT = `
   id,
@@ -116,6 +118,7 @@ export class DriverDeliveriesService {
     const vehicleIds = Array.from(new Set(assignments.map((item: any) => item.vehicle_id).filter(Boolean)));
     if (vehicleIds.length > 0) {
       await supabaseService.from('vehicles').update({ status: 'in_transit' }).in('id', vehicleIds);
+      invalidateVehiclesCache();
     }
 
     const firstAssignment = assignments[0];
@@ -137,6 +140,7 @@ export class DriverDeliveriesService {
         .eq('driver_id', driverId);
     }
 
+    invalidateDriverTrackingContextCache(driverId);
     return this.getMyAssignments(driverId);
   }
 
@@ -202,6 +206,7 @@ export class DriverDeliveriesService {
 
       if (assignment.vehicle_id) {
         await supabaseService.from('vehicles').update({ status: 'available' }).eq('id', assignment.vehicle_id);
+        invalidateVehiclesCache();
       }
     } else if (activeAssignments[0]?.id) {
       await supabaseService
@@ -215,6 +220,7 @@ export class DriverDeliveriesService {
         .eq('driver_id', driverId);
     }
 
+    invalidateDriverTrackingContextCache(driverId);
     return this.getMyAssignments(driverId);
   }
 }

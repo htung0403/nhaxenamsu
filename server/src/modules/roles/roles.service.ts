@@ -1,5 +1,7 @@
 import { supabaseService } from '../../config/supabase';
 import { Role } from '../../types';
+import { invalidateAuthUserCache } from '../../middlewares/auth';
+import { invalidateRolePermissionCache } from '../../middlewares/role';
 
 const slugify = (value: string) =>
   value
@@ -132,6 +134,8 @@ export class RolesService {
 
     if (deactivateError) throw deactivateError;
 
+    invalidateRolePermissionCache();
+    invalidateAuthUserCache();
     return { id: roleId, role_name: role.role_name, deleted: true };
   }
 
@@ -145,6 +149,7 @@ export class RolesService {
     if (deleteError) throw deleteError;
 
     if (!pagePaths.length) {
+      invalidateRolePermissionCache();
       return { role_id: roleId, page_paths: [] };
     }
 
@@ -198,6 +203,7 @@ export class RolesService {
 
     if (insertError) throw insertError;
 
+    invalidateRolePermissionCache();
     return { role_id: roleId, page_paths: pagePaths };
   }
 
@@ -225,6 +231,8 @@ export class RolesService {
     if (deleteError) throw deleteError;
 
     if (!roleIds.length) {
+      invalidateRolePermissionCache(userId);
+      invalidateAuthUserCache(userId);
       return { user_id: userId, role_ids: [] };
     }
 
@@ -233,6 +241,8 @@ export class RolesService {
 
     if (insertError) throw insertError;
 
+    invalidateRolePermissionCache(userId);
+    invalidateAuthUserCache(userId);
     return { user_id: userId, role_ids: roleIds };
   }
 

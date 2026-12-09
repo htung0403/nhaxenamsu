@@ -1,24 +1,39 @@
 import { supabaseService } from '../../config/supabase';
 
+const VEHICLES_CACHE_TTL = 2 * 60 * 1000;
+let vehiclesCache: { data: any[]; timestamp: number } | null = null;
+
+export const invalidateVehiclesCache = () => {
+  vehiclesCache = null;
+};
+
 export class VehicleService {
   static async getAll() {
+    const now = Date.now();
+    if (vehiclesCache && now - vehiclesCache.timestamp < VEHICLES_CACHE_TTL) {
+      return vehiclesCache.data;
+    }
+
     const { data, error } = await supabaseService
       .from('vehicles')
       .select('*, profiles:profiles!vehicles_driver_id_fkey(full_name, phone), responsible_profile:profiles!vehicles_in_charge_id_fkey(full_name, phone)')
       .is('deleted_at', null);
     if (error) throw error;
-    return data;
+    vehiclesCache = { data: data || [], timestamp: now };
+    return vehiclesCache.data;
   }
 
   static async create(vehicleData: any) {
     const { data, error } = await supabaseService.from('vehicles').insert(vehicleData).select().single();
     if (error) throw error;
+    invalidateVehiclesCache();
     return data;
   }
 
   static async update(id: string, vehicleData: any) {
     const { data, error } = await supabaseService.from('vehicles').update(vehicleData).eq('id', id).select().single();
     if (error) throw error;
+    invalidateVehiclesCache();
     return data;
   }
 
@@ -40,6 +55,7 @@ export class VehicleService {
       status: checkinData.checkin_type === 'in' ? 'in_transit' : 'available'
     }).eq('id', vehicleId);
 
+    invalidateVehiclesCache();
     return data;
   }
 
@@ -75,5 +91,6 @@ export class VehicleService {
       .is('deleted_at', null);
 
     if (error) throw error;
+    invalidateVehiclesCache();
   }
 }
