@@ -40,7 +40,7 @@ Các nhóm chức năng nổi bật:
 - JWT + bcryptjs
 - Cloudinary
 - Zalo 
-- Docker/Fly.io/Vercel config
+- Docker/Vercel config
 
 ## Yêu cầu môi trường
 
@@ -273,7 +273,6 @@ Repository có sẵn cấu hình deploy:
 - `client/vercel.json`
 - `server/vercel.json`
 - `server/Dockerfile`
-- `server/fly.toml`
 
 Trước khi deploy, cần cấu hình đầy đủ biến môi trường trên nền tảng tương ứng.
 

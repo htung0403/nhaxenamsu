@@ -4,8 +4,6 @@
 ARG NODE_VERSION=20.18.0
 FROM node:${NODE_VERSION}-slim AS base
 
-LABEL fly_launch_runtime="Node.js"
-
 # Install system fonts and tools in base so they persist
 RUN apt-get update -qq && \
     apt-get install --no-install-recommends -y fonts-dejavu-core fontconfig && \
