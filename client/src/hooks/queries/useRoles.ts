@@ -14,6 +14,7 @@ export function useAppPermissions() {
   return useQuery({
     queryKey: rolesKeys.permissions(),
     queryFn: rolesApi.getPermissions,
+    staleTime: 5 * 60_000,
   });
 }
 
@@ -21,6 +22,7 @@ export function useAppRoles() {
   return useQuery({
     queryKey: rolesKeys.list(),
     queryFn: rolesApi.getRoles,
+    staleTime: 5 * 60_000,
   });
 }
 

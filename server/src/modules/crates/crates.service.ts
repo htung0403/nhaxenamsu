@@ -352,15 +352,32 @@ export class CratesService {
       updated_at: new Date().toISOString(),
     }));
 
-    for (const customerId of uniqueIds) {
-      const patch = role === 'sender'
-        ? { is_sender: enabled, updated_at: new Date().toISOString() }
-        : { is_receiver: enabled, updated_at: new Date().toISOString() };
-      const { error } = await supabaseService
-        .from('crate_accounts')
-        .upsert({ customer_id: customerId, ...patch }, { onConflict: 'customer_id' });
-      if (error) throw error;
+    const nowIso = new Date().toISOString();
+    const { data: existingAccounts, error: existingErr } = await supabaseService
+      .from('crate_accounts')
+      .select('customer_id, is_sender, is_receiver')
+      .in('customer_id', uniqueIds);
+    if (existingErr) throw existingErr;
+
+    const existingMap = new Map<string, { is_sender: boolean; is_receiver: boolean }>();
+    for (const acc of existingAccounts || []) {
+      existingMap.set(acc.customer_id, { is_sender: Boolean(acc.is_sender), is_receiver: Boolean(acc.is_receiver) });
     }
+
+    const upsertPayloads = uniqueIds.map((customerId) => {
+      const prev = existingMap.get(customerId);
+      return {
+        customer_id: customerId,
+        is_sender: role === 'sender' ? enabled : (prev?.is_sender ?? false),
+        is_receiver: role === 'receiver' ? enabled : (prev?.is_receiver ?? false),
+        updated_at: nowIso,
+      };
+    });
+
+    const { error } = await supabaseService
+      .from('crate_accounts')
+      .upsert(upsertPayloads, { onConflict: 'customer_id' });
+    if (error) throw error;
 
     return { updated: uniqueIds.length, role, enabled, rows };
   }
@@ -374,8 +391,10 @@ export class CratesService {
     });
     if (error) throw error;
 
-    const sender = await this.getCustomer(payload.sender_customer_id);
-    const staffName = await this.getProfileName(userId);
+    const [sender, staffName] = await Promise.all([
+      this.getCustomer(payload.sender_customer_id),
+      this.getProfileName(userId),
+    ]);
     const createdAt = data.intake?.created_at;
     const notification = await this.logAndSendNotification({
       type: 'intake',
@@ -414,13 +433,14 @@ export class CratesService {
     });
     if (error) throw error;
 
-    const [sender, receiver] = await Promise.all([
+    const [sender, receiver, staffName] = await Promise.all([
       this.getCustomer(payload.sender_customer_id),
       this.getCustomer(payload.receiver_customer_id),
+      this.getProfileName(userId),
     ]);
-    const staffName = await this.getProfileName(userId);
     const createdAt = data.allocation?.created_at;
-    const senderNotification = await this.logAndSendNotification({
+    const [senderNotification, receiverNotification] = await Promise.all([
+      this.logAndSendNotification({
       type: 'allocation',
       transactionId: data.allocation.id,
       target: { customerId: sender.id, name: sender.name, phone: sender.phone },
@@ -441,8 +461,8 @@ export class CratesService {
           note: `Bù nợ ${data.allocation.debt_applied} két`,
         }],
       },
-    });
-    const receiverNotification = await this.logAndSendNotification({
+    }),
+      this.logAndSendNotification({
       type: 'allocation',
       transactionId: data.allocation.id,
       target: { customerId: receiver.id, name: receiver.name, phone: receiver.phone },
@@ -463,7 +483,8 @@ export class CratesService {
           note: `Tăng chờ ${data.allocation.pending_added} két`,
         }],
       },
-    });
+    }),
+    ]);
 
     return { ...data, notifications: [senderNotification, receiverNotification] };
   }

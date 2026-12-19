@@ -27,6 +27,7 @@ export function useCustomers(type?: string, enabled = true, limit = DEFAULT_CUST
     queryKey: customerKeys.list(type, limit, noOrdersLastMonth),
     queryFn: () => customersApi.getAll(type, limit, noOrdersLastMonth),
     enabled,
+    staleTime: 5 * 60_000,
   });
 }
 

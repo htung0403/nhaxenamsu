@@ -3,6 +3,9 @@ import { DeliveryService } from './delivery.service';
 import type { DeliveryQueries } from './category-delivery.service';
 import { successResponse, errorResponse } from '../../utils/response';
 import { z } from 'zod';
+import { invalidateVehiclesCache } from '../vehicles/vehicles.service';
+import { invalidateDriverDeliveriesCache } from '../driver-deliveries/driver-deliveries.service';
+import { invalidateOrderReadCaches } from '../../utils/orderReadCache';
 
 function queriesFor(res: Response): DeliveryQueries {
   return res.locals.deliveryQueryService || DeliveryService;
@@ -59,6 +62,7 @@ export class DeliveryController {
     try {
       const validated = deliveryOrderSchema.parse(req.body);
       const data = await DeliveryService.create(validated, req.user?.id);
+      invalidateOrderReadCaches('all');
       return res.status(201).json(successResponse(data, 'Delivery order created'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -69,6 +73,7 @@ export class DeliveryController {
     try {
       const validated = deliveryOrderUpdateSchema.parse(req.body);
       const data = await DeliveryService.update(req.params.id, validated);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Delivery order updated'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -184,6 +189,9 @@ export class DeliveryController {
             delivery_time,
             append_only
           );
+      invalidateVehiclesCache();
+      invalidateDriverDeliveriesCache();
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Vehicles assigned'));
     } catch (err: any) {
       console.error('Assign vehicle error:', err);
@@ -195,6 +203,7 @@ export class DeliveryController {
     try {
       const { delivered_quantity } = z.object({ delivered_quantity: z.number() }).parse(req.body);
       const data = await DeliveryService.updateQuantity(req.params.id as string, delivered_quantity);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Delivery quantity updated'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -205,6 +214,7 @@ export class DeliveryController {
     try {
       const { ids } = z.object({ ids: z.array(z.string().uuid()) }).parse(req.body);
       const data = await DeliveryService.confirmOrders(ids);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Đã xác nhận giao hàng'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -231,6 +241,9 @@ export class DeliveryController {
         message: 'Thiếu vehicle_id hoặc trip_ids để hoàn tác',
       }).parse(req.body);
       const data = await DeliveryService.revertVehicle(req.params.id, vehicle_id, delivery_date, trip_ids);
+      invalidateVehiclesCache();
+      invalidateDriverDeliveriesCache();
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Đã hoàn tác xe'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -241,6 +254,7 @@ export class DeliveryController {
     try {
       const { ids } = z.object({ ids: z.array(z.string().uuid()) }).parse(req.body);
       const data = await DeliveryService.deleteOrders(ids, req.user?.id);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Đã huỷ hóa đơn và phiếu liên quan'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -251,6 +265,7 @@ export class DeliveryController {
     try {
       const { ids } = z.object({ ids: z.array(z.string().uuid()) }).parse(req.body);
       const data = await DeliveryService.confirmWarehouse(ids);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Đã xác nhận giao hàng tồn kho'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));

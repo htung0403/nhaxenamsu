@@ -1,4 +1,5 @@
 import { supabaseService } from '../../config/supabase';
+import { pgQuery, withPgFallback } from '../../config/db';
 import { CreatePaymentCollectionDto, SubmitPaymentDto, ConfirmPaymentDto, PaymentCollectionStatus, UserPayload } from '../../types';
 
 export class PaymentCollectionsService {
@@ -68,28 +69,28 @@ export class PaymentCollectionsService {
     const sourceOrderIds = Array.from(new Set([data.deliveryOrderId, ...(data.sourceOrderIds || [])].filter(Boolean)));
     if (sourceOrderIds.length === 0) throw new Error('Vui lòng chọn đơn hàng');
 
-    const { data: deliveryOrders, error: doError } = await supabaseService
-      .from('delivery_orders')
-      .select('id, import_orders(customer_id, total_amount, deleted_at), vegetable_orders(customer_id, total_amount, deleted_at)')
-      .in('id', sourceOrderIds);
+    const [doRes, dvRes, activeCollectionIds] = await Promise.all([
+      supabaseService
+        .from('delivery_orders')
+        .select('id, import_orders(customer_id, total_amount, deleted_at), vegetable_orders(customer_id, total_amount, deleted_at)')
+        .in('id', sourceOrderIds),
+      supabaseService
+        .from('delivery_vehicles')
+        .select('id, delivery_order_id, vehicle_id, expected_amount, assigned_quantity, driver_id, delivery_date, delivery_time, vehicles(in_charge_id)')
+        .in('delivery_order_id', sourceOrderIds),
+      this.getActiveDeliveryVehicleIds(sourceOrderIds),
+    ]);
+
+    const { data: deliveryOrders, error: doError } = doRes;
+    const { data: dvDataList, error: dvError } = dvRes;
 
     if (doError) throw doError;
     if (!deliveryOrders || deliveryOrders.length !== sourceOrderIds.length) throw new Error('Không tìm thấy đầy đủ đơn giao hàng trong nhóm');
     if (deliveryOrders.some((order: any) => this.isDeliveryOrderSourceDeleted(order))) throw new Error('Không thể tạo phiếu thu cho đơn hàng đã xóa');
-
-
-
-    const { data: dvDataList, error: dvError } = await supabaseService
-      .from('delivery_vehicles')
-      .select('id, delivery_order_id, vehicle_id, expected_amount, assigned_quantity, driver_id, delivery_date, delivery_time, vehicles(in_charge_id)')
-      .in('delivery_order_id', sourceOrderIds);
-
     if (dvError) throw dvError;
 
     const assignedRows = (dvDataList || []).filter((dv: any) => dv.driver_id === driverId || dv.vehicles?.in_charge_id === driverId);
     if (assignedRows.length === 0) throw new Error('Bạn không được giao đơn hàng này');
-
-    const activeCollectionIds = await this.getActiveDeliveryVehicleIds(sourceOrderIds);
     const payableRows = assignedRows.filter((dv: any) => !activeCollectionIds.has(dv.id));
     const targetRows = payableRows.length > 0 ? payableRows : assignedRows;
     const vehicleId = targetRows[0].vehicle_id;
@@ -162,6 +163,8 @@ export class PaymentCollectionsService {
     if (data.notes !== undefined) updatePayload.notes = data.notes;
     if (data.imageUrl !== undefined) updatePayload.image_url = data.imageUrl;
 
+    const updateTasks: PromiseLike<{ error: any }>[] = [];
+
     if (data.totalPackages !== undefined || data.expectedAmount !== undefined) {
       const deliveryVehiclePayload: any = {};
       if (data.totalPackages !== undefined) deliveryVehiclePayload.assigned_quantity = data.totalPackages;
@@ -179,26 +182,29 @@ export class PaymentCollectionsService {
           .eq('vehicle_id', pc.vehicle_id);
       }
 
-      const { error: deliveryVehicleError } = await deliveryVehicleQuery;
-
-      if (deliveryVehicleError) throw deliveryVehicleError;
+      updateTasks.push(deliveryVehicleQuery);
     }
 
     if (data.pricePerPackage !== undefined) {
-      const { error: deliveryOrderError } = await supabaseService
-        .from('delivery_orders')
-        .update({ unit_price: data.pricePerPackage })
-        .eq('id', pc.delivery_order_id);
-
-      if (deliveryOrderError) throw deliveryOrderError;
+      updateTasks.push(
+        supabaseService
+          .from('delivery_orders')
+          .update({ unit_price: data.pricePerPackage })
+          .eq('id', pc.delivery_order_id)
+      );
     }
 
-    const { error } = await supabaseService
-      .from('payment_collections')
-      .update(updatePayload)
-      .eq('id', id);
+    updateTasks.push(
+      supabaseService
+        .from('payment_collections')
+        .update(updatePayload)
+        .eq('id', id)
+    );
 
-    if (error) throw error;
+    const results = await Promise.all(updateTasks);
+    for (const res of results) {
+      if (res?.error) throw res.error;
+    }
     return this.getPaymentCollectionById(id);
   }
 
@@ -459,13 +465,90 @@ export class PaymentCollectionsService {
   }
 
   private static async applyConfirmedPayment(pc: any) {
-    await this.updateCustomerDebt(pc.customer_id, pc.collected_amount, pc.id);
+    const [, allocations] = await Promise.all([
+      this.updateCustomerDebt(pc.customer_id, pc.collected_amount, pc.id),
+      this.getPaymentAllocations(pc),
+    ]);
 
-    const allocations = await this.getPaymentAllocations(pc);
-    for (const allocation of allocations) {
-      await this.updateImportOrderPaidAmount(allocation.deliveryOrderId, allocation.amount);
-      await this.updateExportOrderPaymentStatus(allocation.deliveryOrderId, allocation.amount);
-    }
+    const validAllocations = allocations.filter((a) => a.deliveryOrderId && a.amount);
+    if (validAllocations.length === 0) return;
+
+    await withPgFallback(
+      async () => {
+        const deliveryIds = validAllocations.map((a) => a.deliveryOrderId);
+        const amounts = validAllocations.map((a) => a.amount);
+
+        // Atomic SQL updates across all allocations (eliminates K * (4 + M) sequential round-trips)
+        await Promise.all([
+          pgQuery(
+            `WITH alloc AS (
+               SELECT unnest($1::uuid[]) AS delivery_id, unnest($2::numeric[]) AS amt
+             ),
+             agg AS (
+               SELECT d.import_order_id, SUM(a.amt) AS delta
+               FROM alloc a
+               INNER JOIN public.delivery_orders d ON d.id = a.delivery_id
+               WHERE d.vegetable_order_id IS NULL AND d.import_order_id IS NOT NULL
+               GROUP BY d.import_order_id
+             )
+             UPDATE public.import_orders io
+             SET paid_amount = COALESCE(io.paid_amount, 0) + agg.delta
+             FROM agg
+             WHERE io.id = agg.import_order_id`,
+            [deliveryIds, amounts]
+          ),
+          pgQuery(
+            `WITH alloc AS (
+               SELECT unnest($1::uuid[]) AS delivery_id, unnest($2::numeric[]) AS amt
+             ),
+             agg AS (
+               SELECT d.vegetable_order_id, SUM(a.amt) AS delta
+               FROM alloc a
+               INNER JOIN public.delivery_orders d ON d.id = a.delivery_id
+               WHERE d.vegetable_order_id IS NOT NULL
+               GROUP BY d.vegetable_order_id
+             )
+             UPDATE public.vegetable_orders vo
+             SET paid_amount = COALESCE(vo.paid_amount, 0) + agg.delta
+             FROM agg
+             WHERE vo.id = agg.vegetable_order_id`,
+            [deliveryIds, amounts]
+          ),
+          pgQuery(
+            `WITH alloc AS (
+               SELECT unnest($1::text[]) AS delivery_id, unnest($2::numeric[]) AS amt
+             ),
+             agg AS (
+               SELECT delivery_id, SUM(amt) AS delta
+               FROM alloc
+               GROUP BY delivery_id
+             )
+             UPDATE public.export_orders eo
+             SET
+               paid_amount = COALESCE(eo.paid_amount, 0) + agg.delta,
+               payment_status = CASE
+                 WHEN COALESCE(eo.paid_amount, 0) + agg.delta >= COALESCE(eo.debt_amount, 0) AND COALESCE(eo.debt_amount, 0) > 0 THEN 'paid'
+                 WHEN COALESCE(eo.paid_amount, 0) + agg.delta > 0 THEN 'partial'
+                 ELSE 'unpaid'
+               END
+             FROM agg
+             WHERE eo.product_id = agg.delivery_id`,
+            [deliveryIds, amounts]
+          ),
+        ]);
+      },
+      async () => {
+        await Promise.all(
+          validAllocations.map(async (allocation) => {
+            await Promise.all([
+              this.updateImportOrderPaidAmount(allocation.deliveryOrderId, allocation.amount),
+              this.updateExportOrderPaymentStatus(allocation.deliveryOrderId, allocation.amount),
+            ]);
+          })
+        );
+      },
+      'paymentCollections.applyConfirmedPayment'
+    );
   }
 
   private static async updateImportOrderPaidAmount(deliveryOrderId: string, collectedAmount: number) {

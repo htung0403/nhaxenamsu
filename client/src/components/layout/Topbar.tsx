@@ -66,9 +66,9 @@ const Topbar: React.FC<TopbarProps> = ({ sidebarOpen, setSidebarOpen }) => {
   useEffect(() => {
     if (user) {
       const initialFetch = setTimeout(() => { if (!document.hidden) void fetchNotifications(); }, 0);
-      const interval = setInterval(() => { if (!document.hidden) void fetchNotifications(); }, 180000);
+      const interval = setInterval(() => { if (!document.hidden) void fetchNotifications(); }, 300000);
       const handleVisibilityChange = () => {
-        if (!document.hidden && Date.now() - lastNotifFetchRef.current >= 60000) {
+        if (!document.hidden && Date.now() - lastNotifFetchRef.current >= 180000) {
           void fetchNotifications();
         }
       };
@@ -136,7 +136,8 @@ const Topbar: React.FC<TopbarProps> = ({ sidebarOpen, setSidebarOpen }) => {
       'cai-dat-he-thong': 'Cài đặt hệ thống',
       'zalo-tong-ket-tap-hoa': 'Tổng kết Zalo tạp hóa',
       'zalo-tong-ket-vua-rau': 'Tổng kết Zalo vựa rau',
-      'zalo-tong-ket-nguoi-gui-rau': 'Tổng kết Zalo người gửi rau'
+      'zalo-tong-ket-nguoi-gui-rau': 'Tổng kết Zalo người gửi rau',
+      'in-ton-kho': 'In tồn kho'
     };
 
     const segment = path.split('/').pop() || '';

@@ -5,6 +5,9 @@ const minimumBytes = 1024;
 
 export const deliveryJsonCompression: RequestHandler = (req, res, next) => {
   if (req.method !== 'GET') return next();
+  if ((res as any).__jsonCompressionWrapped) return next();
+  (res as any).__jsonCompressionWrapped = true;
+
   const send = res.send.bind(res);
   res.send = (body: unknown) => {
     const contentType = String(res.getHeader('Content-Type') || '');

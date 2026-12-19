@@ -1,9 +1,10 @@
 import { randomUUID } from 'crypto';
 import { supabaseService } from '../../config/supabase';
-import { format, startOfWeek } from 'date-fns';
+import { formatDate as format, startOfWeekDate as startOfWeek } from '../../utils/date';
 import { buildPhoneCandidates } from '../../utils/phoneAuth';
 import { hashPassword } from '../../utils/password';
 import { PROFILE_SELECT_PUBLIC } from '../../constants/profileColumns';
+import { invalidateAuthUserCache } from '../../middlewares/auth';
 
 export class HRService {
   static async getEmployees() {
@@ -57,9 +58,10 @@ export class HRService {
       .from('profiles')
       .update({ is_active })
       .eq('id', id)
-      .select()
+      .select(PROFILE_SELECT_PUBLIC)
       .single();
     if (error) throw error;
+    invalidateAuthUserCache(id);
     return data;
   }
 
@@ -113,6 +115,7 @@ export class HRService {
       .single();
 
     if (error) throw error;
+    invalidateAuthUserCache(id);
     return data;
   }
 
@@ -454,22 +457,14 @@ export class HRService {
   }
 
   static async confirmExpense(id: string, adminId: string) {
-    const { data: existing, error: fetchError } = await supabaseService
-      .from('expenses')
-      .select('id, payment_status')
-      .eq('id', id)
-      .maybeSingle();
-
-    if (fetchError) throw fetchError;
-    if (!existing) throw new Error('Không tìm thấy phiếu chi phí');
-
+    const nowIso = new Date().toISOString();
     const { data, error } = await supabaseService
       .from('expenses')
       .update({
         payment_status: 'confirmed',
         confirmed_by: adminId,
-        confirmed_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
+        confirmed_at: nowIso,
+        updated_at: nowIso,
       })
       .eq('id', id)
       .select(`
@@ -478,8 +473,9 @@ export class HRService {
         vehicle:vehicles!expenses_vehicle_id_fkey(id, license_plate),
         confirmer:profiles!expenses_confirmed_by_fkey(id, full_name)
       `)
-      .single();
+      .maybeSingle();
     if (error) throw error;
+    if (!data) throw new Error('Không tìm thấy phiếu chi phí');
     return data;
   }
 

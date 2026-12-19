@@ -1,9 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { format } from 'date-fns';
+import { formatDate as format } from '../../utils/date';
 import crypto from 'crypto';
 import { env } from '../../config/env';
 import { logger } from '../../utils/logger';
+import { BoundedTtlCache } from '../../utils/memoryCache';
+import { invalidateNotificationsCache } from './notifications.routes';
+
+const zaloThreadIdCache = new BoundedTtlCache<string>({ maxEntries: 1000, defaultTtlMs: 24 * 60 * 60 * 1000 });
 import { DeliveryNoteGenerator } from '../../utils/deliveryNoteGenerator';
 import {
   assignVegetableTaiRanksByDate,
@@ -176,6 +180,7 @@ export class ZaloService {
       }));
 
       await supabaseService.from('notifications').insert(notifications);
+      invalidateNotificationsCache();
     } catch (err) {
       logger.error('[ZaloService] Failed to notify admins:', err);
     }
@@ -682,11 +687,16 @@ export class ZaloService {
       }
     }
 
+    const cachedThreadId = zaloThreadIdCache.get(phone);
+    if (cachedThreadId) return cachedThreadId;
+
     const result: any = await api.findUser(phone);
     // Prefer direct uid fields from findUser response for deterministic resolution.
     const directId = result?.uid || result?.userId || result?.data?.uid || result?.data?.userId || result?.data?.id;
     if (directId) {
-      return String(directId);
+      const resolved = String(directId);
+      zaloThreadIdCache.set(phone, resolved);
+      return resolved;
     }
 
     // Fallback only when direct uid is unavailable.
@@ -694,7 +704,9 @@ export class ZaloService {
     if (changedProfiles && typeof changedProfiles === 'object') {
       const keys = Object.keys(changedProfiles);
       if (keys.length > 0) {
-        return String(keys[0]).split('_')[0] || null;
+        const resolved = String(keys[0]).split('_')[0] || null;
+        if (resolved) zaloThreadIdCache.set(phone, resolved);
+        return resolved;
       }
     }
 
@@ -703,31 +715,36 @@ export class ZaloService {
 
   private async buildImageAttachments(imageUrls: string[]): Promise<ZcaAttachmentSource[]> {
     const limitedUrls = imageUrls.slice(0, 5);
-    const attachments: ZcaAttachmentSource[] = [];
-
-    for (let i = 0; i < limitedUrls.length; i++) {
-      const url = limitedUrls[i];
-      try {
-        const response = await fetch(url);
-        if (!response.ok) continue;
+    const now = Date.now();
+    const settled = await Promise.allSettled(
+      limitedUrls.map(async (url, i): Promise<ZcaAttachmentSource | null> => {
+        const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+        if (!response.ok) return null;
 
         const arrayBuffer = await response.arrayBuffer();
         const data = Buffer.from(arrayBuffer);
         const contentType = response.headers.get('content-type') || 'image/jpeg';
         const ext = this.extensionFromContentType(contentType);
 
-        attachments.push({
+        return {
           data,
-          filename: `delivery-${Date.now()}-${i}.${ext}`,
+          filename: `delivery-${now}-${i}.${ext}`,
           metadata: {
             totalSize: data.length,
           },
-        });
-      } catch (err) {
-        logger.warn(`[ZaloService] Failed to fetch attachment from URL ${url}:`, err);
+        };
+      })
+    );
+
+    const attachments: ZcaAttachmentSource[] = [];
+    for (let i = 0; i < settled.length; i++) {
+      const item = settled[i];
+      if (item.status === 'fulfilled' && item.value) {
+        attachments.push(item.value);
+      } else if (item.status === 'rejected') {
+        logger.warn(`[ZaloService] Failed to fetch image attachment (${limitedUrls[i]}):`, item.reason);
       }
     }
-
     return attachments;
   }
 

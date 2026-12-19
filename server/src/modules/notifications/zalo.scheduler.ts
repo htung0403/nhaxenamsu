@@ -1,8 +1,12 @@
 import cron from 'node-cron';
 import { zaloService } from './zalo.service';
 import { supabaseService } from '../../config/supabase';
+import { pgQuery, withPgFallback } from '../../config/db';
 import { logger } from '../../utils/logger';
 import { invalidateNotificationsCache } from './notifications.routes';
+
+const DISCONNECT_ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000; // Alert at most once every 6 hours while disconnected
+let lastDisconnectAlertAt = 0;
 
 /**
  * Normalizes phone numbers to Zalo format (+84...)
@@ -28,10 +32,22 @@ const createAdminNotification = async (
   type: 'info' | 'warning' | 'success' = 'warning'
 ) => {
   try {
-    const { data: admins } = await supabaseService
-      .from('profiles')
-      .select('id')
-      .eq('role', 'admin');
+    const admins = await withPgFallback(
+      async () => {
+        const { rows } = await pgQuery<{ id: string }>(
+          `SELECT id FROM public.profiles WHERE role = 'admin'`
+        );
+        return rows;
+      },
+      async () => {
+        const { data } = await supabaseService
+          .from('profiles')
+          .select('id')
+          .eq('role', 'admin');
+        return data || [];
+      },
+      'zaloScheduler.getAdmins'
+    );
 
     if (!admins || admins.length === 0) {
       logger.warn('[ZaloScheduler] No admin users found to notify');
@@ -56,30 +72,57 @@ const createAdminNotification = async (
 };
 
 /**
- * Check Zalo connection status every 30 minutes
+ * Check Zalo connection status every 30 minutes (with 6h alert cooldown to prevent notification table bloat)
  */
 const checkZaloConnection = async () => {
-  logger.info('[ZaloScheduler] Checking Zalo connection status...');
   try {
     const connection = await zaloService.checkConnection();
 
     if (!connection.connected) {
-      logger.warn('[ZaloScheduler] Zalo connection failed. Sending alert to admins.');
-      await createAdminNotification(
-        '⚠️ Zalo Notification mất kết nối',
-        connection.error || 'Phiên Zalo đã hết hạn hoặc không hợp lệ. Vui lòng đăng nhập lại qua QR code trong trang Cài đặt.',
-        'warning'
-      );
+      const now = Date.now();
+      if (now - lastDisconnectAlertAt >= DISCONNECT_ALERT_COOLDOWN_MS) {
+        lastDisconnectAlertAt = now;
+        logger.warn('[ZaloScheduler] Zalo connection failed. Sending alert to admins.');
+        await createAdminNotification(
+          '⚠️ Zalo Notification mất kết nối',
+          connection.error || 'Phiên Zalo đã hết hạn hoặc không hợp lệ. Vui lòng đăng nhập lại qua QR code trong trang Cài đặt.',
+          'warning'
+        );
+      }
     } else {
-      logger.info('[ZaloScheduler] Zalo connection is healthy');
+      lastDisconnectAlertAt = 0;
     }
   } catch (err) {
     logger.error('[ZaloScheduler] Failed to check Zalo connection:', err);
-    await createAdminNotification(
-      '❌ Lỗi kiểm tra Zalo',
-      `Không thể kiểm tra kết nối Zalo: ${String(err)}`,
-      'warning'
+    const now = Date.now();
+    if (now - lastDisconnectAlertAt >= DISCONNECT_ALERT_COOLDOWN_MS) {
+      lastDisconnectAlertAt = now;
+      await createAdminNotification(
+        '❌ Lỗi kiểm tra Zalo',
+        `Không thể kiểm tra kết nối Zalo: ${String(err)}`,
+        'warning'
+      );
+    }
+  }
+};
+
+/**
+ * Daily cleanup for old notifications (>30 days) to protect Supabase Free Plan 500 MB DB limit
+ */
+const cleanupOldNotifications = async () => {
+  try {
+    const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    await withPgFallback(
+      async () => {
+        await pgQuery(`DELETE FROM public.notifications WHERE created_at < $1`, [cutoff]);
+      },
+      async () => {
+        await supabaseService.from('notifications').delete().lt('created_at', cutoff);
+      },
+      'notifications.cleanupOld'
     );
+  } catch (err) {
+    logger.error('[ZaloScheduler] Failed to cleanup old notifications:', err);
   }
 };
 
@@ -87,29 +130,49 @@ const checkZaloConnection = async () => {
 
 let cachedSettings: Record<string, string> = {
   zalo_summary_time_grocery: '17:00',
-  zalo_summary_time_supplier: '17:00',
-  zalo_summary_time_sender: '17:00',
+  zalo_summary_time_supplier: '17:03',
+  zalo_summary_time_sender: '17:06',
 };
 let lastCacheUpdate = 0;
 const CACHE_TTL = 15 * 60 * 1000; // 15 minutes
 
+const vnHourMinFormatter = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Ho_Chi_Minh',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false
+});
+
 const updateSettingsCache = async () => {
   try {
-    const { data } = await supabaseService
-      .from('general_settings')
-      .select('setting_key, setting_value')
-      .in('setting_key', [
-        'zalo_summary_time_grocery',
-        'zalo_summary_time_supplier',
-        'zalo_summary_time_sender'
-      ]);
+    const data = await withPgFallback(
+      async () => {
+        const { rows } = await pgQuery<{ setting_key: string; setting_value: string }>(
+          `SELECT setting_key, setting_value
+           FROM public.general_settings
+           WHERE setting_key IN ('zalo_summary_time_grocery', 'zalo_summary_time_supplier', 'zalo_summary_time_sender')`
+        );
+        return rows;
+      },
+      async () => {
+        const { data: rows } = await supabaseService
+          .from('general_settings')
+          .select('setting_key, setting_value')
+          .in('setting_key', [
+            'zalo_summary_time_grocery',
+            'zalo_summary_time_supplier',
+            'zalo_summary_time_sender'
+          ]);
+        return rows || [];
+      },
+      'zaloScheduler.updateSettingsCache'
+    );
 
     if (data) {
       data.forEach(s => {
         cachedSettings[s.setting_key] = s.setting_value;
       });
       lastCacheUpdate = Date.now();
-      logger.info('[ZaloScheduler] Settings cache updated');
     }
   } catch (err) {
     logger.error('[ZaloScheduler] Failed to update settings cache:', err);
@@ -122,19 +185,13 @@ export const initZaloScheduler = () => {
 
   // 2. Check every minute if any summary should be sent
   cron.schedule('* * * * *', async () => {
-    // Refresh cache if expired
     if (Date.now() - lastCacheUpdate > CACHE_TTL) {
       await updateSettingsCache();
     }
 
-    const nowVN = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Ho_Chi_Minh',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false
-    }).format(new Date());
+    const nowVN = vnHourMinFormatter.format(new Date());
 
-    logger.info(`[ZaloScheduler] Minute check: ${nowVN} | Cached times: G:${cachedSettings.zalo_summary_time_grocery} V:${cachedSettings.zalo_summary_time_supplier} S:${cachedSettings.zalo_summary_time_sender}`);
+    logger.debug(`[ZaloScheduler] Minute check: ${nowVN} | Cached times: G:${cachedSettings.zalo_summary_time_grocery} V:${cachedSettings.zalo_summary_time_supplier} S:${cachedSettings.zalo_summary_time_sender}`);
 
     // Check Grocery Summary
     if (nowVN === cachedSettings.zalo_summary_time_grocery) {
@@ -168,6 +225,12 @@ export const initZaloScheduler = () => {
     await checkZaloConnection();
   });
 
+  // 4. Prune old notifications daily at 02:30 VN time
+  cron.schedule('30 2 * * *', async () => {
+    await cleanupOldNotifications();
+  }, {
+    timezone: 'Asia/Ho_Chi_Minh'
+  });
+
   logger.info('[ZaloScheduler] Dynamic daily summary job initialized');
-  logger.info('[ZaloScheduler] Zalo connection check scheduled every 30 minutes');
 };

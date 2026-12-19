@@ -1,22 +1,30 @@
 import { supabaseService } from '../../config/supabase';
+import { pgQuery, withPgFallback } from '../../config/db';
+import { BoundedTtlCache } from '../../utils/memoryCache';
 import { invalidateLockScheduleCache } from '../../middlewares/auth';
 
 const SETTINGS_CACHE_TTL = 5 * 60 * 1000;
 
-let priceSettingsCache: { data: any[]; timestamp: number } | null = null;
-let roleSalariesCache: { data: any[]; timestamp: number } | null = null;
-let generalSettingsCache: { data: any[]; timestamp: number } | null = null;
+const priceSettingsCache = new BoundedTtlCache<any[]>({ maxEntries: 2, defaultTtlMs: SETTINGS_CACHE_TTL });
+const roleSalariesCache = new BoundedTtlCache<any[]>({ maxEntries: 2, defaultTtlMs: SETTINGS_CACHE_TTL });
+const generalSettingsCache = new BoundedTtlCache<any[]>({ maxEntries: 2, defaultTtlMs: SETTINGS_CACHE_TTL });
 
 export class PriceSettingsService {
   static async getAll() {
-    const now = Date.now();
-    if (priceSettingsCache && now - priceSettingsCache.timestamp < SETTINGS_CACHE_TTL) {
-      return priceSettingsCache.data;
-    }
-    const { data, error } = await supabaseService.from('price_settings').select('*');
-    if (error) throw error;
-    priceSettingsCache = { data: data || [], timestamp: now };
-    return priceSettingsCache.data;
+    return priceSettingsCache.getOrSet('all', () =>
+      withPgFallback(
+        async () => {
+          const { rows } = await pgQuery(`SELECT * FROM public.price_settings`);
+          return rows;
+        },
+        async () => {
+          const { data, error } = await supabaseService.from('price_settings').select('*');
+          if (error) throw error;
+          return data || [];
+        },
+        'settings.priceSettings'
+      )
+    );
   }
 
   static async update(key: string, value: number, description: string | undefined, updatedBy: string) {
@@ -27,7 +35,7 @@ export class PriceSettingsService {
       .select()
       .single();
     if (error) throw error;
-    priceSettingsCache = null;
+    priceSettingsCache.clear();
     return data;
   }
 
@@ -38,14 +46,20 @@ export class PriceSettingsService {
 
   // Role Salaries
   static async getRoleSalaries() {
-    const now = Date.now();
-    if (roleSalariesCache && now - roleSalariesCache.timestamp < SETTINGS_CACHE_TTL) {
-      return roleSalariesCache.data;
-    }
-    const { data, error } = await supabaseService.from('role_salaries').select('*').order('created_at', { ascending: true });
-    if (error) throw error;
-    roleSalariesCache = { data: data || [], timestamp: now };
-    return roleSalariesCache.data;
+    return roleSalariesCache.getOrSet('all', () =>
+      withPgFallback(
+        async () => {
+          const { rows } = await pgQuery(`SELECT * FROM public.role_salaries ORDER BY created_at ASC`);
+          return rows;
+        },
+        async () => {
+          const { data, error } = await supabaseService.from('role_salaries').select('*').order('created_at', { ascending: true });
+          if (error) throw error;
+          return data || [];
+        },
+        'settings.roleSalaries'
+      )
+    );
   }
 
   static async upsertRoleSalary(key: string, name: string, dailyWage: number, description?: string) {
@@ -63,33 +77,44 @@ export class PriceSettingsService {
       .select()
       .single();
     if (error) throw error;
-    roleSalariesCache = null;
+    roleSalariesCache.clear();
     return data;
   }
 
   static async deleteRoleSalary(key: string) {
     const { error } = await supabaseService.from('role_salaries').delete().eq('role_key', key);
     if (error) throw error;
-    roleSalariesCache = null;
+    roleSalariesCache.clear();
     return true;
   }
 }
 
 export class GeneralSettingsService {
   static async getAll() {
-    const now = Date.now();
-    if (generalSettingsCache && now - generalSettingsCache.timestamp < SETTINGS_CACHE_TTL) {
-      return generalSettingsCache.data;
-    }
-    const { data, error } = await supabaseService.from('general_settings').select('*');
-    if (error) throw error;
-    generalSettingsCache = { data: data || [], timestamp: now };
-    return generalSettingsCache.data;
+    return generalSettingsCache.getOrSet('all', () =>
+      withPgFallback(
+        async () => {
+          const { rows } = await pgQuery(`SELECT * FROM public.general_settings`);
+          return rows;
+        },
+        async () => {
+          const { data, error } = await supabaseService.from('general_settings').select('*');
+          if (error) throw error;
+          return data || [];
+        },
+        'settings.generalSettings'
+      )
+    );
   }
 
   static async getByKey(key: string) {
     const all = await this.getAll();
     return all.find((item: any) => item.setting_key === key) || null;
+  }
+
+  static async getShopName(): Promise<string> {
+    const setting = await this.getByKey('SHOP_NAME');
+    return String(setting?.setting_value || '').trim() || 'Chành Xe';
   }
 
   static async upsert(key: string, value: any, description: string | undefined, updatedBy: string) {
@@ -107,7 +132,7 @@ export class GeneralSettingsService {
       .select()
       .single();
     if (error) throw error;
-    generalSettingsCache = null;
+    generalSettingsCache.clear();
     if (key === 'system_lock_schedule') {
       invalidateLockScheduleCache();
     }

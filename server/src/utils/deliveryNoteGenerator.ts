@@ -236,7 +236,7 @@ export class DeliveryNoteGenerator {
       </svg>
     `;
 
-    return await sharp(Buffer.from(svg)).png().toBuffer();
+    return await sharp(Buffer.from(svg)).png({ palette: true, colours: 16, compressionLevel: 6, effort: 4 }).toBuffer();
   }
 
   private static buildSupplierPriceKey(item: SupplierSummaryItem): string {
@@ -442,7 +442,7 @@ export class DeliveryNoteGenerator {
       </svg>
     `;
 
-    return await sharp(Buffer.from(svg)).png().toBuffer();
+    return await sharp(Buffer.from(svg)).png({ palette: true, colours: 16, compressionLevel: 6, effort: 4 }).toBuffer();
   }
 
   /**
@@ -573,7 +573,7 @@ export class DeliveryNoteGenerator {
       </svg>
     `;
 
-    return await sharp(Buffer.from(svg)).png().toBuffer();
+    return await sharp(Buffer.from(svg)).png({ palette: true, colours: 16, compressionLevel: 6, effort: 4 }).toBuffer();
   }
 
   /**
@@ -627,25 +627,25 @@ export class DeliveryNoteGenerator {
       rowsSvg += `
         <g>
           <rect x="${xPositions[0]}" y="${y}" width="${colWidths[0]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[0] + 8}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}">${escapeXml(item.senderName || '-')}</text>
+          <text x="${xPositions[0] + 8}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}">${escapeXml(item.senderName || '-')}</text>
 
           <rect x="${xPositions[1]}" y="${y}" width="${colWidths[1]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[1] + colWidths[1] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" text-anchor="middle">${item.taiRank || ''}</text>
+          <text x="${xPositions[1] + colWidths[1] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" text-anchor="middle">${item.taiRank || ''}</text>
 
           <rect x="${xPositions[2]}" y="${y}" width="${colWidths[2]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[2] + colWidths[2] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" text-anchor="middle">${escapeXml(item.licensePlate || '-')}</text>
+          <text x="${xPositions[2] + colWidths[2] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" text-anchor="middle">${escapeXml(item.licensePlate || '-')}</text>
 
           <rect x="${xPositions[3]}" y="${y}" width="${colWidths[3]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[3] + colWidths[3] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" text-anchor="middle">${item.quantity || 0}</text>
+          <text x="${xPositions[3] + colWidths[3] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" text-anchor="middle">${item.quantity || 0}</text>
 
           <rect x="${xPositions[4]}" y="${y}" width="${colWidths[4]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[4] + 8}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}">${escapeXml(formatProductName(item))}</text>
+          <text x="${xPositions[4] + 8}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}">${escapeXml(formatProductName(item))}</text>
 
           <rect x="${xPositions[5]}" y="${y}" width="${colWidths[5]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[5] + colWidths[5] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" text-anchor="middle">${formatNumber(priceK)}</text>
+          <text x="${xPositions[5] + colWidths[5] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" text-anchor="middle">${formatNumber(priceK)}</text>
 
           <rect x="${xPositions[6]}" y="${y}" width="${colWidths[6]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[6] + colWidths[6] - 8}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" text-anchor="end">${formatNumber(item.total || 0)}</text>
+          <text x="${xPositions[6] + colWidths[6] - 8}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" text-anchor="end">${formatNumber(item.total || 0)}</text>
         </g>
       `;
     });
@@ -655,16 +655,16 @@ export class DeliveryNoteGenerator {
     rowsSvg += `
       <g>
         <rect x="${xPositions[0]}" y="${totalY}" width="${firstTotalWidth}" height="${rowHeight}" fill="white" stroke="black" />
-        <text x="${xPositions[0] + firstTotalWidth - 8}" y="${totalY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="end">Tổng Số Lượng</text>
+        <text x="${xPositions[0] + firstTotalWidth - 8}" y="${totalY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="end">Tổng Số Lượng</text>
 
         <rect x="${xPositions[3]}" y="${totalY}" width="${colWidths[3]}" height="${rowHeight}" fill="white" stroke="black" />
-        <text x="${xPositions[3] + colWidths[3] / 2}" y="${totalY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">${formatNumber(totalQuantity)}</text>
+        <text x="${xPositions[3] + colWidths[3] / 2}" y="${totalY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">${formatNumber(totalQuantity)}</text>
 
         <rect x="${xPositions[4]}" y="${totalY}" width="${colWidths[4]}" height="${rowHeight}" fill="white" stroke="black" />
         <rect x="${xPositions[5]}" y="${totalY}" width="${colWidths[5]}" height="${rowHeight}" fill="white" stroke="black" />
 
         <rect x="${xPositions[6]}" y="${totalY}" width="${colWidths[6]}" height="${rowHeight}" fill="white" stroke="black" />
-        <text x="${xPositions[6] + colWidths[6] - 8}" y="${totalY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="end">${formatNumber(totalMoney)}</text>
+        <text x="${xPositions[6] + colWidths[6] - 8}" y="${totalY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="end">${formatNumber(totalMoney)}</text>
       </g>
     `;
 
@@ -672,20 +672,20 @@ export class DeliveryNoteGenerator {
       <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
         <rect x="0" y="0" width="${width}" height="${height}" fill="white" />
 
-        <text x="${width / 2}" y="58" font-family="'Times New Roman', serif" font-size="46" font-weight="bold" text-anchor="middle">${escapeXml(data.shopName || 'Nhà Xe Năm Sự')}</text>
-        <text x="${width / 2}" y="100" font-family="'Times New Roman', serif" font-size="40" font-weight="bold" text-anchor="middle">Phiếu Tổng Kết Hàng Đã Nhận</text>
+        <text x="${width / 2}" y="58" font-family="'DejaVu Serif', serif" font-size="46" font-weight="bold" text-anchor="middle">${escapeXml(data.shopName || 'Nhà Xe Năm Sự')}</text>
+        <text x="${width / 2}" y="100" font-family="'DejaVu Serif', serif" font-size="40" font-weight="bold" text-anchor="middle">Phiếu Tổng Kết Hàng Đã Nhận</text>
 
-        <text x="${tableX}" y="150" font-family="'Times New Roman', serif" font-size="${boldFontSize}" font-weight="bold">Tên Vựa: ${escapeXml(data.supplierName || '-')}</text>
-        <text x="${tableX + tableWidth}" y="150" font-family="'Times New Roman', serif" font-size="${boldFontSize}" font-weight="bold" text-anchor="end">Ngày: ${escapeXml(data.date || '')}</text>
+        <text x="${tableX}" y="150" font-family="'DejaVu Serif', serif" font-size="${boldFontSize}" font-weight="bold">Tên Vựa: ${escapeXml(data.supplierName || '-')}</text>
+        <text x="${tableX + tableWidth}" y="150" font-family="'DejaVu Serif', serif" font-size="${boldFontSize}" font-weight="bold" text-anchor="end">Ngày: ${escapeXml(data.date || '')}</text>
 
         <rect x="${tableX}" y="${tableY}" width="${tableWidth}" height="${rowHeight}" fill="#f3f4f6" stroke="black" stroke-width="1.5" />
-        <text x="${xPositions[0] + 8}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold">Người Gửi</text>
-        <text x="${xPositions[1] + colWidths[1] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">Tài</text>
-        <text x="${xPositions[2] + colWidths[2] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">Số Xe</text>
-        <text x="${xPositions[3] + colWidths[3] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">SL</text>
-        <text x="${xPositions[4] + 8}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold">Tên Hàng</text>
-        <text x="${xPositions[5] + colWidths[5] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">Tiền(K)</text>
-        <text x="${xPositions[6] + colWidths[6] - 8}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="end">Thành Tiền</text>
+        <text x="${xPositions[0] + 8}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold">Người Gửi</text>
+        <text x="${xPositions[1] + colWidths[1] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">Tài</text>
+        <text x="${xPositions[2] + colWidths[2] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">Số Xe</text>
+        <text x="${xPositions[3] + colWidths[3] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">SL</text>
+        <text x="${xPositions[4] + 8}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold">Tên Hàng</text>
+        <text x="${xPositions[5] + colWidths[5] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">Tiền(K)</text>
+        <text x="${xPositions[6] + colWidths[6] - 8}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="end">Thành Tiền</text>
 
         <line x1="${xPositions[1]}" y1="${tableY}" x2="${xPositions[1]}" y2="${tableY + rowHeight}" stroke="black" />
         <line x1="${xPositions[2]}" y1="${tableY}" x2="${xPositions[2]}" y2="${tableY + rowHeight}" stroke="black" />
@@ -698,7 +698,7 @@ export class DeliveryNoteGenerator {
       </svg>
     `;
 
-    return await sharp(Buffer.from(svg)).png().toBuffer();
+    return await sharp(Buffer.from(svg)).png({ palette: true, colours: 16, compressionLevel: 6, effort: 4 }).toBuffer();
   }
 
   /**
@@ -750,19 +750,19 @@ export class DeliveryNoteGenerator {
       rowsSvg += `
         <g>
           <rect x="${xPositions[0]}" y="${y}" width="${colWidths[0]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[0] + 8}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}">${escapeXml(supplierName)}</text>
+          <text x="${xPositions[0] + 8}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}">${escapeXml(supplierName)}</text>
 
           <rect x="${xPositions[1]}" y="${y}" width="${colWidths[1]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[1] + colWidths[1] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" text-anchor="middle">${item.taiRank || ''}</text>
+          <text x="${xPositions[1] + colWidths[1] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" text-anchor="middle">${item.taiRank || ''}</text>
 
           <rect x="${xPositions[2]}" y="${y}" width="${colWidths[2]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[2] + colWidths[2] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" text-anchor="middle">${escapeXml(item.licensePlate || '-')}</text>
+          <text x="${xPositions[2] + colWidths[2] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" text-anchor="middle">${escapeXml(item.licensePlate || '-')}</text>
 
           <rect x="${xPositions[3]}" y="${y}" width="${colWidths[3]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[3] + colWidths[3] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" text-anchor="middle">${item.quantity || 0}</text>
+          <text x="${xPositions[3] + colWidths[3] / 2}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" text-anchor="middle">${item.quantity || 0}</text>
 
           <rect x="${xPositions[4]}" y="${y}" width="${colWidths[4]}" height="${rowHeight}" fill="white" stroke="black" />
-          <text x="${xPositions[4] + 8}" y="${y + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}">${escapeXml(formatProductName(item))}</text>
+          <text x="${xPositions[4] + 8}" y="${y + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}">${escapeXml(formatProductName(item))}</text>
         </g>
       `;
     });
@@ -772,10 +772,10 @@ export class DeliveryNoteGenerator {
     rowsSvg += `
       <g>
         <rect x="${xPositions[0]}" y="${totalY}" width="${firstTotalWidth}" height="${rowHeight}" fill="white" stroke="black" />
-        <text x="${xPositions[0] + firstTotalWidth - 8}" y="${totalY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="end">Tổng Số Lượng</text>
+        <text x="${xPositions[0] + firstTotalWidth - 8}" y="${totalY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="end">Tổng Số Lượng</text>
 
         <rect x="${xPositions[3]}" y="${totalY}" width="${colWidths[3]}" height="${rowHeight}" fill="white" stroke="black" />
-        <text x="${xPositions[3] + colWidths[3] / 2}" y="${totalY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">${formatNumber(totalQuantity)}</text>
+        <text x="${xPositions[3] + colWidths[3] / 2}" y="${totalY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">${formatNumber(totalQuantity)}</text>
 
         <rect x="${xPositions[4]}" y="${totalY}" width="${colWidths[4]}" height="${rowHeight}" fill="white" stroke="black" />
       </g>
@@ -785,18 +785,18 @@ export class DeliveryNoteGenerator {
       <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
         <rect x="0" y="0" width="${width}" height="${height}" fill="white" />
 
-        <text x="${width / 2}" y="58" font-family="'Times New Roman', serif" font-size="46" font-weight="bold" text-anchor="middle">${escapeXml(data.shopName || 'Nhà Xe Năm Sự')}</text>
-        <text x="${width / 2}" y="100" font-family="'Times New Roman', serif" font-size="40" font-weight="bold" text-anchor="middle">Phiếu Tổng Kết Hàng Đã Gửi</text>
+        <text x="${width / 2}" y="58" font-family="'DejaVu Serif', serif" font-size="46" font-weight="bold" text-anchor="middle">${escapeXml(data.shopName || 'Nhà Xe Năm Sự')}</text>
+        <text x="${width / 2}" y="100" font-family="'DejaVu Serif', serif" font-size="40" font-weight="bold" text-anchor="middle">Phiếu Tổng Kết Hàng Đã Gửi</text>
 
-        <text x="${tableX}" y="150" font-family="'Times New Roman', serif" font-size="${boldFontSize}" font-weight="bold">Người Gửi: ${escapeXml(data.senderName || '-')}</text>
-        <text x="${tableX + tableWidth}" y="150" font-family="'Times New Roman', serif" font-size="${boldFontSize}" font-weight="bold" text-anchor="end">Ngày: ${escapeXml(data.date || '')}</text>
+        <text x="${tableX}" y="150" font-family="'DejaVu Serif', serif" font-size="${boldFontSize}" font-weight="bold">Người Gửi: ${escapeXml(data.senderName || '-')}</text>
+        <text x="${tableX + tableWidth}" y="150" font-family="'DejaVu Serif', serif" font-size="${boldFontSize}" font-weight="bold" text-anchor="end">Ngày: ${escapeXml(data.date || '')}</text>
 
         <rect x="${tableX}" y="${tableY}" width="${tableWidth}" height="${rowHeight}" fill="#f3f4f6" stroke="black" stroke-width="1.5" />
-        <text x="${xPositions[0] + 8}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold">Tên Vựa</text>
-        <text x="${xPositions[1] + colWidths[1] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">Tài</text>
-        <text x="${xPositions[2] + colWidths[2] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">Số Xe</text>
-        <text x="${xPositions[3] + colWidths[3] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">SL</text>
-        <text x="${xPositions[4] + 8}" y="${tableY + rowHeight / 2 + 6}" font-family="'Times New Roman', serif" font-size="${fontSize}" font-weight="bold">Tên Hàng</text>
+        <text x="${xPositions[0] + 8}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold">Tên Vựa</text>
+        <text x="${xPositions[1] + colWidths[1] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">Tài</text>
+        <text x="${xPositions[2] + colWidths[2] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">Số Xe</text>
+        <text x="${xPositions[3] + colWidths[3] / 2}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold" text-anchor="middle">SL</text>
+        <text x="${xPositions[4] + 8}" y="${tableY + rowHeight / 2 + 6}" font-family="'DejaVu Serif', serif" font-size="${fontSize}" font-weight="bold">Tên Hàng</text>
 
         <line x1="${xPositions[1]}" y1="${tableY}" x2="${xPositions[1]}" y2="${tableY + rowHeight}" stroke="black" />
         <line x1="${xPositions[2]}" y1="${tableY}" x2="${xPositions[2]}" y2="${tableY + rowHeight}" stroke="black" />
@@ -807,6 +807,6 @@ export class DeliveryNoteGenerator {
       </svg>
     `;
 
-    return await sharp(Buffer.from(svg)).png().toBuffer();
+    return await sharp(Buffer.from(svg)).png({ palette: true, colours: 16, compressionLevel: 6, effort: 4 }).toBuffer();
   }
 }

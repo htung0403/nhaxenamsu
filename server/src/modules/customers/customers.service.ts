@@ -1,10 +1,26 @@
 import { randomUUID } from 'crypto';
-import { format, subMonths } from 'date-fns';
+import { formatDate as format, subMonthsDate as subMonths } from '../../utils/date';
 import { supabaseService } from '../../config/supabase';
+import { pgQuery, withPgFallback } from '../../config/db';
+import { BoundedTtlCache } from '../../utils/memoryCache';
+import { invalidateOrderReadCaches } from '../../utils/orderReadCache';
+
+const CUSTOMERS_LIST_CACHE_TTL = 3 * 60 * 1000;
+const customersListCache = new BoundedTtlCache<any[]>({
+  maxEntries: 16,
+  defaultTtlMs: CUSTOMERS_LIST_CACHE_TTL,
+  maxBytes: 4 * 1024 * 1024,
+});
+
+export const invalidateCustomersCache = () => {
+  customersListCache.clear();
+  invalidateOrderReadCaches('all');
+};
 import { hashPassword } from '../../utils/password';
 import { normalizeEntityNameKey } from '../../utils/normalizeEntityName';
 import { ImportOrderService } from '../import-orders/import-orders.service';
 import { ProductService } from '../products/products.service';
+import { VehicleService } from '../vehicles/vehicles.service';
 import { DeliveryService } from '../delivery/delivery.service';
 import {
   applyCustomerBinding,
@@ -192,32 +208,61 @@ export class CustomerService {
     if (isLoyal !== undefined) {
       query = query.eq('is_loyal', isLoyal);
     }
-    return query;
+    return query.order('id', { ascending: true });
   }
 
   static async getAll(type?: string, isLoyal?: boolean, limit?: number, noOrdersLastMonth = false) {
-    if (!limit) {
-      const { data, error } = await this.buildCustomerListQuery(type, isLoyal);
-      if (error) throw error;
-      return noOrdersLastMonth
-        ? this.filterCustomersWithoutOrdersLastMonth(data || [])
-        : data;
-    }
+    const cacheKey = `${type || 'all'}|${isLoyal === undefined ? 'any' : String(isLoyal)}|${limit || 'all'}|${noOrdersLastMonth ? '1' : '0'}`;
+    return customersListCache.getOrSet(cacheKey, () =>
+      withPgFallback(
+        async () => {
+          const clauses = ['c.deleted_at IS NULL'];
+          const params: any[] = [];
+          if (type) {
+            params.push(type);
+            clauses.push(`c.customer_type = ${params.length}`);
+          }
+          if (isLoyal !== undefined) {
+            params.push(isLoyal);
+            clauses.push(`c.is_loyal = ${params.length}`);
+          }
+          let sql = `SELECT c.* FROM public.customers c WHERE ${clauses.join(' AND ')} ORDER BY c.id ASC`;
+          if (limit && limit > 0) {
+            params.push(limit);
+            sql += ` LIMIT ${params.length}`;
+          }
+          const { rows } = await pgQuery(sql, params);
+          return noOrdersLastMonth
+            ? this.filterCustomersWithoutOrdersLastMonth(rows)
+            : rows;
+        },
+        async () => {
+          if (!limit) {
+            const { data, error } = await this.buildCustomerListQuery(type, isLoyal);
+            if (error) throw error;
+            return noOrdersLastMonth
+              ? this.filterCustomersWithoutOrdersLastMonth(data || [])
+              : data || [];
+          }
 
-    const customers: any[] = [];
-    const pageSize = 1000;
+          const customers: any[] = [];
+          const pageSize = 1000;
 
-    for (let from = 0; from < limit; from += pageSize) {
-      const to = Math.min(from + pageSize, limit) - 1;
-      const { data, error } = await this.buildCustomerListQuery(type, isLoyal).range(from, to);
-      if (error) throw error;
-      customers.push(...(data || []));
-      if (!data || data.length < to - from + 1) break;
-    }
+          for (let from = 0; from < limit; from += pageSize) {
+            const to = Math.min(from + pageSize, limit) - 1;
+            const { data, error } = await this.buildCustomerListQuery(type, isLoyal).range(from, to);
+            if (error) throw error;
+            customers.push(...(data || []));
+            if (!data || data.length < to - from + 1) break;
+          }
 
-    return noOrdersLastMonth
-      ? this.filterCustomersWithoutOrdersLastMonth(customers)
-      : customers;
+          return noOrdersLastMonth
+            ? this.filterCustomersWithoutOrdersLastMonth(customers)
+            : customers;
+        },
+        'customers.getAll'
+      )
+    );
   }
 
   static async getVegetableReceiverCustomersBySender(senderId: string) {
@@ -296,35 +341,22 @@ export class CustomerService {
       .select();
       
     if (error) throw error;
+    invalidateCustomersCache();
     return data;
   }
 
   static async getDeliveryOrders(id: string) {
-    const { data: importOrders, error: ioError } = await supabaseService
-      .from('import_orders')
-      .select('id')
-      .eq('customer_id', id);
-      
-    if (ioError) throw ioError;
-    if (!importOrders || importOrders.length === 0) return [];
+    const { data, error } = await supabaseService
+      .from('delivery_orders')
+      .select('*, import_orders!inner(id, deleted_at), delivery_vehicles(*, profiles:driver_id(full_name))')
+      .eq('order_category', 'standard')
+      .eq('import_orders.customer_id', id)
+      .is('import_orders.deleted_at', null)
+      .order('created_at', { ascending: false })
+      .limit(500);
 
-    const importOrderIds = importOrders.map((o: any) => o.id);
-    const CHUNK_SIZE = 100;
-    const allDeliveryOrders: any[] = [];
-    
-    for (let i = 0; i < importOrderIds.length; i += CHUNK_SIZE) {
-      const chunk = importOrderIds.slice(i, i + CHUNK_SIZE);
-      const { data, error } = await supabaseService
-        .from('delivery_orders')
-        .select('*, delivery_vehicles(*, profiles:driver_id(full_name))')
-        .eq('order_category', 'standard')
-        .in('import_order_id', chunk);
-        
-      if (error) throw error;
-      if (data) allDeliveryOrders.push(...data);
-    }
-    
-    return allDeliveryOrders;
+    if (error) throw error;
+    return data || [];
   }
 
   static async getMyDeliveryOrders(userId: string) {
@@ -332,52 +364,90 @@ export class CustomerService {
     const customerId = customer.id;
     const orderCategory = policy.orderCategory;
     const binding = policy.binding;
+    const sourceTable = orderCategory === 'vegetable' ? 'vegetable_orders' : 'import_orders';
+    const ownerColumn = binding === 'sender' ? 'sender_id' : 'customer_id';
 
-    const deliveryOrders = await DeliveryService.getAllToday(undefined, undefined, orderCategory);
-    return (deliveryOrders || []).filter((order: any) => {
-      const sourceOrder = orderCategory === 'vegetable' ? order.vegetable_orders : order.import_orders;
-      if (!sourceOrder) return false;
-      if (binding === 'sender') return sourceOrder.sender_id === customerId;
-      return sourceOrder.customer_id === customerId;
-    });
+    const d = new Date();
+    d.setDate(d.getDate() - 7);
+    const sinceDate = d.toISOString().split('T')[0];
+
+    const sourceSelect =
+      orderCategory === 'vegetable'
+        ? 'vegetable_orders!inner(order_code, order_date, order_time, created_at, sender_name, sender_id, receiver_name, receiver_phone, customer_id, selected_alias, license_plate, driver_name, received_by, customers:customers!vegetable_orders_customer_id_fkey(name, phone), sender_customers:customers!vegetable_orders_sender_id_fkey(name, phone), total_amount, payment_status, profiles:profiles!received_by(full_name), receipt_image_url, receipt_image_urls, vegetable_order_items(id, image_url, image_urls, products(name)), deleted_at)'
+        : 'import_orders!inner(order_code, order_date, order_time, created_at, sender_name, sender_id, receiver_name, receiver_phone, customer_id, selected_alias, is_return_to_sg, license_plate, driver_name, received_by, admin_confirmed_at, customers:customers!import_orders_customer_id_fkey(name, phone), sender_customers:customers!import_orders_sender_id_fkey(name, phone), total_amount, payment_status, profiles:profiles!received_by(full_name, role), receipt_image_url, receipt_image_urls, import_order_items(id, image_url, image_urls, products(name)), deleted_at)';
+
+    const { data, error } = await supabaseService
+      .from('delivery_orders')
+      .select(`*, ${sourceSelect}, delivery_vehicles(*, profiles:profiles!delivery_vehicles_driver_id_fkey(full_name, phone), vehicles(license_plate, in_charge_id)), payment_collections(id, status, vehicle_id, delivery_vehicle_id, expected_amount, collected_amount, image_url)`)
+      .eq('order_category', orderCategory)
+      .eq(`${sourceTable}.${ownerColumn}`, customerId)
+      .is(`${sourceTable}.deleted_at`, null)
+      .or(`confirmed_at.gte.${sinceDate}T00:00:00,and(confirmed_at.is.null,created_at.gte.${sinceDate}T00:00:00)`)
+      .order('created_at', { ascending: false })
+      .limit(500);
+
+    if (error) throw error;
+    return data || [];
   }
 
   static async getMyDeliveryVehicles(userId: string) {
-    const { policy } = await this.getCustomerByUserIdOrThrow(userId);
+    const [{ policy }, vehicles] = await Promise.all([
+      this.getCustomerByUserIdOrThrow(userId),
+      VehicleService.getAll(),
+    ]);
     const goodsCategory = policy.orderCategory === 'vegetable' ? 'vegetable' : 'grocery';
 
-    const { data, error } = await supabaseService
-      .from('vehicles')
-      .select('id, license_plate, goods_categories')
-      .is('deleted_at', null)
-      .order('license_plate', { ascending: true });
-
-    if (error) throw error;
-
-    return (data || []).filter((vehicle: any) => {
-      if (!Array.isArray(vehicle.goods_categories) || vehicle.goods_categories.length === 0) return true;
-      return vehicle.goods_categories.includes(goodsCategory);
-    });
+    return (vehicles || [])
+      .filter((vehicle: any) => {
+        if (!Array.isArray(vehicle.goods_categories) || vehicle.goods_categories.length === 0) return true;
+        return vehicle.goods_categories.includes(goodsCategory);
+      })
+      .map((vehicle: any) => ({
+        id: vehicle.id,
+        license_plate: vehicle.license_plate,
+        goods_categories: vehicle.goods_categories,
+      }))
+      .sort((a: any, b: any) => String(a.license_plate || '').localeCompare(String(b.license_plate || '')));
   }
 
-  static async updateDeliveryOrderPrices(customerId: string, updates: { deliveryOrderId: string, unitPrice: number }[]) {
-    const results = [];
-    for (const update of updates) {
-      const { data, error } = await supabaseService
-        .from('delivery_orders')
-        .update({ 
-          unit_price: update.unitPrice, 
-          price_confirmed: true 
-        })
-        .eq('id', update.deliveryOrderId)
-        .select();
-        
-      if (error) throw error;
-      if (data && data.length > 0) {
-         results.push(data[0]);
-      }
-    }
-    return results;
+  static async updateDeliveryOrderPrices(_customerId: string, updates: { deliveryOrderId: string, unitPrice: number }[]) {
+    if (!updates || updates.length === 0) return [];
+    invalidateOrderReadCaches('delivery');
+    return withPgFallback(
+      async () => {
+        const ids = updates.map((u) => u.deliveryOrderId);
+        const prices = updates.map((u) => u.unitPrice);
+        const { rows } = await pgQuery(
+          `UPDATE public.delivery_orders d
+           SET unit_price = v.unit_price, price_confirmed = true
+           FROM (SELECT unnest($1::uuid[]) AS id, unnest($2::numeric[]) AS unit_price) v
+           WHERE d.id = v.id
+           RETURNING d.*`,
+          [ids, prices]
+        );
+        return rows;
+      },
+      async () => {
+        const results: any[] = [];
+        for (let i = 0; i < updates.length; i += 6) {
+          const chunk = updates.slice(i, i + 6);
+          const batch = await Promise.all(
+            chunk.map(async (update) => {
+              const { data, error } = await supabaseService
+                .from('delivery_orders')
+                .update({ unit_price: update.unitPrice, price_confirmed: true })
+                .eq('id', update.deliveryOrderId)
+                .select();
+              if (error) throw error;
+              return data && data.length > 0 ? data[0] : null;
+            })
+          );
+          for (const row of batch) if (row) results.push(row);
+        }
+        return results;
+      },
+      'customers.updateDeliveryOrderPrices'
+    );
   }
 
   static async getById(id: string) {
@@ -403,21 +473,30 @@ export class CustomerService {
   }
 
   static async getOrders(id: string) {
-    const { data: stdOrders, error: stdError } = await supabaseService
-      .from('import_orders')
-      .select('*')
-      .eq('customer_id', id);
-    if (stdError) throw stdError;
-
-    const { data: vegOrders, error: vegError } = await supabaseService
-      .from('vegetable_orders')
-      .select('*')
-      .eq('customer_id', id);
-    if (vegError) throw vegError;
+    const [stdRes, vegRes] = await Promise.all([
+      supabaseService
+        .from('import_orders')
+        .select('*')
+        .eq('customer_id', id)
+        .is('deleted_at', null)
+        .order('order_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .limit(500),
+      supabaseService
+        .from('vegetable_orders')
+        .select('*')
+        .eq('customer_id', id)
+        .is('deleted_at', null)
+        .order('order_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .limit(500),
+    ]);
+    if (stdRes.error) throw stdRes.error;
+    if (vegRes.error) throw vegRes.error;
 
     const allData = [
-      ...(stdOrders || []).map(o => ({ ...o, order_category: 'standard' })),
-      ...(vegOrders || []).map(o => ({ ...o, order_category: 'vegetable' }))
+      ...(stdRes.data || []).map((o) => ({ ...o, order_category: 'standard' })),
+      ...(vegRes.data || []).map((o) => ({ ...o, order_category: 'vegetable' })),
     ];
 
     allData.sort((a, b) => new Date(b.order_date).getTime() - new Date(a.order_date).getTime() || new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
@@ -428,23 +507,30 @@ export class CustomerService {
     const { customer } = await this.getCustomerByUserIdOrThrow(userId);
     const customerId = customer.id;
 
-    const { data: stdOrders, error: stdError } = await supabaseService
-      .from('import_orders')
-      .select('*, import_order_items(*, products(*))')
-      .is('deleted_at', null)
-      .or(`customer_id.eq.${customerId},sender_id.eq.${customerId}`);
-    if (stdError) throw stdError;
-
-    const { data: vegOrders, error: vegError } = await supabaseService
-      .from('vegetable_orders')
-      .select('*, vegetable_order_items(*, products(*))')
-      .is('deleted_at', null)
-      .or(`customer_id.eq.${customerId},sender_id.eq.${customerId}`);
-    if (vegError) throw vegError;
+    const [stdRes, vegRes] = await Promise.all([
+      supabaseService
+        .from('import_orders')
+        .select('*, import_order_items(*, products(*))')
+        .is('deleted_at', null)
+        .or(`customer_id.eq.${customerId},sender_id.eq.${customerId}`)
+        .order('order_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .limit(500),
+      supabaseService
+        .from('vegetable_orders')
+        .select('*, vegetable_order_items(*, products(*))')
+        .is('deleted_at', null)
+        .or(`customer_id.eq.${customerId},sender_id.eq.${customerId}`)
+        .order('order_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .limit(500),
+    ]);
+    if (stdRes.error) throw stdRes.error;
+    if (vegRes.error) throw vegRes.error;
 
     const allData = [
-      ...(stdOrders || []).map((order) => ({ ...order, order_category: 'standard' as const })),
-      ...(vegOrders || []).map((order) => {
+      ...(stdRes.data || []).map((order) => ({ ...order, order_category: 'standard' as const })),
+      ...(vegRes.data || []).map((order) => {
         const mapped = { ...order, order_category: 'vegetable' as const };
         if (mapped.vegetable_order_items) {
           mapped.import_order_items = mapped.vegetable_order_items;
@@ -563,6 +649,7 @@ export class CustomerService {
 
     const { data, error } = await supabaseService.from('customers').insert(customerData).select().single();
     if (error) throw error;
+    invalidateCustomersCache();
     return data;
   }
 
@@ -587,6 +674,7 @@ export class CustomerService {
       .single();
 
     if (error) throw error;
+    invalidateCustomersCache();
     return data;
   }
 
@@ -598,6 +686,7 @@ export class CustomerService {
       .is('deleted_at', null);
 
     if (error) throw error;
+    invalidateCustomersCache();
   }
 
   static async softDeleteMany(ids: string[]) {
@@ -616,6 +705,7 @@ export class CustomerService {
       if (error) throw error;
     }
 
+    invalidateCustomersCache();
     return { deleted: uniqueIds.length };
   }
 
@@ -639,6 +729,7 @@ export class CustomerService {
     });
 
     if (error) throw error;
+    invalidateCustomersCache();
     return { success: true, data };
   }
 
@@ -695,6 +786,7 @@ export class CustomerService {
       if (roleError) throw roleError;
     }
 
+    invalidateCustomersCache();
     return { id };
   }
 
@@ -706,6 +798,7 @@ export class CustomerService {
     });
 
     if (error) throw error;
+    invalidateCustomersCache();
     return data;
   }
 
@@ -716,6 +809,7 @@ export class CustomerService {
     });
 
     if (error) throw error;
+    invalidateCustomersCache();
     return data;
   }
 }

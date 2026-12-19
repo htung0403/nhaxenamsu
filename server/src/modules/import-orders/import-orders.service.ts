@@ -1,5 +1,13 @@
 import { supabaseService } from '../../config/supabase';
-import { format } from 'date-fns';
+const format = (date: Date, pattern: string): string => {
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return pattern
+    .replace(/yyyy/g, String(date.getFullYear()))
+    .replace(/MM/g, pad2(date.getMonth() + 1))
+    .replace(/dd/g, pad2(date.getDate()))
+    .replace(/HH/g, pad2(date.getHours()))
+    .replace(/mm/g, pad2(date.getMinutes()));
+};
 import type { UserPayload } from '../../types';
 import type { OrderCategory } from '../../types/order-category';
 import {
@@ -296,9 +304,25 @@ export class ImportOrderService {
 
     if (orderError) throw orderError;
 
-    for (const item of itemPaymentUpdates) {
+    if (itemPaymentUpdates.length === 1) {
+      const item = itemPaymentUpdates[0];
       const { error } = await supabaseService.from(iName).update({ payment_status: item.payment_status }).eq('id', item.id).eq(fkName, id);
       if (error) throw error;
+    } else if (itemPaymentUpdates.length > 1) {
+      const byStatus = new Map<string, string[]>();
+      for (const item of itemPaymentUpdates) {
+        const list = byStatus.get(item.payment_status) || [];
+        list.push(item.id);
+        byStatus.set(item.payment_status, list);
+      }
+      const results = await Promise.all(
+        Array.from(byStatus.entries()).map(([status, itemIds]) =>
+          supabaseService.from(iName).update({ payment_status: status }).in('id', itemIds).eq(fkName, id)
+        )
+      );
+      for (const res of results) {
+        if (res.error) throw res.error;
+      }
     }
 
     if (assignedEdit && actor) {

@@ -13,6 +13,7 @@ export function useWarehouses(enabled = true) {
     queryKey: warehouseKeys.list(),
     queryFn: () => warehouseApi.getAll(),
     enabled,
+    staleTime: 5 * 60_000,
   });
 }
 

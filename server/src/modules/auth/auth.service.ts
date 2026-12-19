@@ -4,6 +4,7 @@ import { env } from '../../config/env';
 import { Role } from '../../types';
 import { buildPhoneCandidates } from '../../utils/phoneAuth';
 import { hashPassword, verifyPassword } from '../../utils/password';
+import { invalidateAuthUserCache } from '../../middlewares/auth';
 
 const JWT_EXPIRES: jwt.SignOptions['expiresIn'] = '7d';
 
@@ -122,6 +123,7 @@ export class AuthService {
     const { error } = await supabaseService.from('profiles').update(dbPayload).eq('id', userId);
 
     if (error) throw error;
+    invalidateAuthUserCache(userId);
     return { success: true };
   }
 }

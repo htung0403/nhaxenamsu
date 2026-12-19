@@ -175,22 +175,32 @@ export async function prepareAssignedVegetableEdit(order: VegetableOrder, submit
     throw new Error('Không thể đổi khách hàng khi đơn đã ghi nhận tiền thanh toán; cần xử lý phiếu thu trước');
   }
   const productIds = [...new Set(submitted.flatMap((row) => row.product_id ? [row.product_id] : []))];
+  const deliveryIds = (order.delivery_orders || []).map((row) => row.id);
+
+  const [productsRes, collectionsRes] = await Promise.all([
+    productIds.length
+      ? supabaseService.from('products').select('id, name').in('id', productIds)
+      : Promise.resolve({ data: [] as any[], error: null }),
+    deliveryIds.length
+      ? supabaseService.from('payment_collections')
+          .select('id, status, delivery_order_id, delivery_vehicle_id, source_order_ids, expected_amount, collected_amount')
+          .or(`delivery_order_id.in.(${deliveryIds.join(',')}),source_order_ids.ov.{${deliveryIds.join(',')}}`)
+          .neq('status', 'cancelled')
+      : Promise.resolve({ data: [] as any[], error: null }),
+  ]);
+
+  if (productsRes.error) throw productsRes.error;
   if (productIds.length) {
-    const { data: products, error } = await supabaseService.from('products').select('id, name').in('id', productIds);
-    if (error) throw error;
+    const productById = new Map((productsRes.data || []).map((candidate: any) => [candidate.id, candidate]));
     for (const row of plan.rows) {
-      const product = products?.find((candidate) => candidate.id === row.item.product_id);
+      const product = row.item.product_id ? productById.get(row.item.product_id) : undefined;
       if (row.item.product_id && !product) throw new Error('Không tìm thấy sản phẩm của dòng hàng');
       row.productName = product?.name || row.item.package_type || 'Hàng hóa';
     }
   }
-  const deliveryIds = (order.delivery_orders || []).map((row) => row.id);
   if (deliveryIds.length) {
-    const { data, error } = await supabaseService.from('payment_collections')
-      .select('id, status, delivery_order_id, delivery_vehicle_id, source_order_ids, expected_amount, collected_amount')
-      .or(`delivery_order_id.in.(${deliveryIds.join(',')}),source_order_ids.ov.{${deliveryIds.join(',')}}`)
-      .neq('status', 'cancelled');
-    if (error) throw error;
+    if (collectionsRes.error) throw collectionsRes.error;
+    const data = collectionsRes.data;
     plan.collections = data || [];
     const hasLockedPayment = plan.collections.some((row) => row.status !== 'draft' && (
       plan.customerId !== order.customer_id

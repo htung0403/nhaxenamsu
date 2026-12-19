@@ -1,13 +1,23 @@
 import { supabaseService } from '../../config/supabase';
 import type { GroceryDirection } from '../../utils/groceryDirection';
 import { listDeliveryOrders, listDeliveryInventory } from './delivery-queries';
-import { format } from 'date-fns';
+const format = (date: Date, pattern: string): string => {
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return pattern
+    .replace(/yyyy/g, String(date.getFullYear()))
+    .replace(/MM/g, pad2(date.getMonth() + 1))
+    .replace(/dd/g, pad2(date.getDate()))
+    .replace(/HH/g, pad2(date.getHours()))
+    .replace(/mm/g, pad2(date.getMinutes()));
+};
 import { randomUUID } from 'node:crypto';
 import type { UserPayload } from '../../types';
 
 import { zaloService } from '../notifications/zalo.service';
 import { normalizePhoneForAuth } from '../../utils/phoneAuth';
 import { logger } from '../../utils/logger';
+
+let publicShopNameCache: { value: string; expiresAt: number } | null = null;
 
 export class DeliveryService {
   /** TIME / chuỗi từ DB → "HH:mm" cho phiếu xuất */
@@ -386,23 +396,25 @@ export class DeliveryService {
         const sourceOrder = Array.isArray(ioOrVeg) ? ioOrVeg[0] : ioOrVeg;
         const customerId = sourceOrder?.customer_id ?? null;
 
-        for (const dv of (data || [])) {
-          if (Number(dv.expected_amount || 0) > 0) {
-            try {
-              await supabaseService.from('payment_collections').insert({
-                delivery_order_id: deliveryId,
-                customer_id: customerId,
-                driver_id: dv.driver_id,
-                vehicle_id: dv.vehicle_id,
-                delivery_vehicle_id: dv.id,
-                expected_amount: dv.expected_amount,
-                collected_amount: dv.expected_amount,
-                collected_at: new Date().toISOString(),
-                status: 'draft',
-              });
-            } catch (pcError) {
-              console.error('Failed to auto-create payment collection for driver', dv.driver_id, pcError);
-            }
+        const collectedAtIso = new Date().toISOString();
+        const draftRows = (data || [])
+          .filter((dv: any) => Number(dv.expected_amount || 0) > 0)
+          .map((dv: any) => ({
+            delivery_order_id: deliveryId,
+            customer_id: customerId,
+            driver_id: dv.driver_id,
+            vehicle_id: dv.vehicle_id,
+            delivery_vehicle_id: dv.id,
+            expected_amount: dv.expected_amount,
+            collected_amount: dv.expected_amount,
+            collected_at: collectedAtIso,
+            status: 'draft',
+          }));
+        if (draftRows.length > 0) {
+          try {
+            await supabaseService.from('payment_collections').insert(draftRows.length === 1 ? draftRows[0] : draftRows);
+          } catch (pcError) {
+            console.error('Failed to auto-create payment collections for delivery', deliveryId, pcError);
           }
         }
       }
@@ -634,18 +646,21 @@ export class DeliveryService {
     const allImportIds = sourceOrders.map((o: any) => o.import_order_id).filter(Boolean);
     const allVegIds = sourceOrders.map((o: any) => o.vegetable_order_id).filter(Boolean);
 
+    const targetIds = sourceOrders.map((o: any) => o.id);
+    const confirmedAtIso = new Date().toISOString();
+    const confirmTasks: PromiseLike<any>[] = [
+      supabaseService
+        .from('delivery_orders')
+        .update({ status: 'can_giao', confirmed_at: confirmedAtIso })
+        .in('id', targetIds),
+    ];
     if (allImportIds.length > 0) {
-      await supabaseService.from('import_orders').update({ selected_alias: null }).in('id', allImportIds);
+      confirmTasks.push(supabaseService.from('import_orders').update({ selected_alias: null }).in('id', allImportIds));
     }
     if (allVegIds.length > 0) {
-      await supabaseService.from('vegetable_orders').update({ selected_alias: null }).in('id', allVegIds);
+      confirmTasks.push(supabaseService.from('vegetable_orders').update({ selected_alias: null }).in('id', allVegIds));
     }
-
-    const targetIds = sourceOrders.map((o: any) => o.id);
-    const { error: updateError } = await supabaseService
-      .from('delivery_orders')
-      .update({ status: 'can_giao', confirmed_at: new Date().toISOString() })
-      .in('id', targetIds);
+    const [{ error: updateError }] = await Promise.all(confirmTasks);
 
     if (updateError) throw updateError;
 
@@ -892,12 +907,12 @@ export class DeliveryService {
         import_orders (
           order_code, receiver_name, selected_alias, receipt_image_url, receipt_image_urls,
           customers:customers!import_orders_customer_id_fkey (name),
-          import_order_items (id, quantity, unit_price, image_url, image_urls, products(name))
+          import_order_items (image_url, image_urls)
         ),
         vegetable_orders (
           order_code, receiver_name, selected_alias, receipt_image_url, receipt_image_urls,
           customers:customers!vegetable_orders_customer_id_fkey (name),
-          vegetable_order_items (id, quantity, unit_price, image_url, image_urls, products(name))
+          vegetable_order_items (image_url, image_urls)
         ),
         delivery_vehicles (
           id, assigned_quantity, expected_amount, delivery_time, delivery_date, image_urls,
@@ -947,13 +962,19 @@ export class DeliveryService {
 
     const orderCode = source?.order_code || delivery.id.slice(0, 8).toUpperCase();
 
-    // Get shop name
-    const { data: shopNameSetting } = await supabaseService
-      .from('general_settings')
-      .select('setting_value')
-      .eq('setting_key', 'SHOP_NAME')
-      .maybeSingle();
-    const shopName = shopNameSetting?.setting_value || 'Năm Sự';
+    // Get shop name (5-min in-memory cache)
+    let shopName = 'Năm Sự';
+    if (publicShopNameCache && Date.now() < publicShopNameCache.expiresAt) {
+      shopName = publicShopNameCache.value;
+    } else {
+      const { data: shopNameSetting } = await supabaseService
+        .from('general_settings')
+        .select('setting_value')
+        .eq('setting_key', 'SHOP_NAME')
+        .maybeSingle();
+      shopName = String(shopNameSetting?.setting_value || '').trim() || 'Năm Sự';
+      publicShopNameCache = { value: shopName, expiresAt: Date.now() + 5 * 60 * 1000 };
+    }
 
     return {
       id: delivery.id,

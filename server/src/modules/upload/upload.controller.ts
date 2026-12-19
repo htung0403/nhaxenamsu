@@ -39,18 +39,32 @@ export class UploadController {
 
       const file = req.file;
       const folderPath = req.body.folder || 'import-orders';
-
-      const b64 = Buffer.from(file.buffer).toString('base64');
-      const dataURI = "data:" + file.mimetype + ";base64," + b64;
       const uploadConfig = getCloudinaryUploadConfig();
 
-      const result = await cloudinary.uploader.upload(dataURI, {
-        cloud_name: uploadConfig.cloud_name,
-        api_key: uploadConfig.api_key,
-        api_secret: uploadConfig.api_secret,
-        folder: folderPath,
-        format: 'webp',
-        quality: 'auto'
+      // Stream buffer directly to Cloudinary (avoids +33% base64 RAM allocation on Render 512 MB)
+      // and cap dimensions at 1600px WebP to reduce storage & bandwidth.
+      const result = await new Promise<{ secure_url: string; public_id: string }>((resolve, reject) => {
+        const uploadStream = cloudinary.uploader.upload_stream(
+          {
+            cloud_name: uploadConfig.cloud_name,
+            api_key: uploadConfig.api_key,
+            api_secret: uploadConfig.api_secret,
+            folder: folderPath,
+            format: 'webp',
+            quality: 'auto:good',
+            transformation: [{ width: 1600, height: 1600, crop: 'limit' }],
+          },
+          (error, uploadResult) => {
+            if (error || !uploadResult) {
+              return reject(error || new Error('Cloudinary upload failed'));
+            }
+            resolve({
+              secure_url: uploadResult.secure_url,
+              public_id: uploadResult.public_id,
+            });
+          }
+        );
+        uploadStream.end(file.buffer);
       });
 
       return res.status(200).json(successResponse({

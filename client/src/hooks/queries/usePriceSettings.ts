@@ -11,6 +11,7 @@ export function usePriceSettings() {
   return useQuery({
     queryKey: priceSettingsKeys.all,
     queryFn: () => settingsApi.getPrices(),
+    staleTime: 5 * 60_000,
   });
 }
 
@@ -31,6 +32,7 @@ export function useRoleSalaries() {
   return useQuery({
     queryKey: priceSettingsKeys.roles,
     queryFn: () => settingsApi.getRoleSalaries(),
+    staleTime: 5 * 60_000,
   });
 }
 
@@ -68,6 +70,7 @@ export function useGeneralSettings() {
   return useQuery({
     queryKey: generalSettingsKeys.all,
     queryFn: () => settingsApi.getGeneralSettings(),
+    staleTime: 5 * 60_000,
   });
 }
 
@@ -75,6 +78,7 @@ export function useGeneralSetting(key: string) {
   return useQuery({
     queryKey: generalSettingsKeys.detail(key),
     queryFn: () => settingsApi.getGeneralSettingByKey(key),
+    staleTime: 5 * 60_000,
   });
 }
 

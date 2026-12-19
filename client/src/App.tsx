@@ -17,6 +17,7 @@ import ReturnToSgOrdersPage from './pages/import-orders/ReturnToSgOrdersPage';
 import ExportOrdersPage from './pages/export-orders/ExportOrdersPage';
 import DeliveryPage from './pages/delivery/DeliveryPage';
 import WarehousesPage from './pages/warehouse/WarehousesPage';
+import PrintWarehouseInventoryPage from './pages/warehouse/PrintWarehouseInventoryPage';
 import ProductSettingsPage from './pages/warehouse/ProductSettingsPage';
 import VegetableProductSettingsPage from './pages/warehouse/VegetableProductSettingsPage';
 import VegetableWarehousePage from './pages/warehouse/VegetableWarehousePage';
@@ -182,6 +183,7 @@ function AppRoutes() {
         <Route path="/app/hang-hoa/giao-hang" element={<DeliveryPage />} />
         <Route path="/app/hang-hoa/in-phieu-giao" element={<PrintDeliveryPage />} />
         <Route path="/app/hang-hoa/kho" element={<WarehousesPage />} />
+        <Route path="/app/hang-hoa/in-ton-kho" element={<PrintWarehouseInventoryPage />} />
         <Route path="/app/hang-hoa/cai-dat" element={<ProductSettingsPage />} />
         <Route path="/app/hang-hoa/cai-dat-rau" element={<VegetableProductSettingsPage />} />
         <Route path="/app/hang-hoa/bao-tai-rau" element={<ZaloVegetableArrivalManagePage />} />

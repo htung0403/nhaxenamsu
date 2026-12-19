@@ -1,6 +1,8 @@
 import { createHash } from 'crypto';
 import { env } from '../../config/env';
 import { supabaseService } from '../../config/supabase';
+import { pgQuery, withPgFallback } from '../../config/db';
+import { BoundedTtlCache } from '../../utils/memoryCache';
 
 type NominatimResult = {
   lat?: string;
@@ -45,8 +47,21 @@ export type AddressSuggestion = {
   provider: 'vietmap';
 };
 
-let lastNominatimRequestAt = 0;
+const FETCH_TIMEOUT_MS = 8_000;
 const VIETMAP_DEFAULT_FOCUS = '10.7769,106.7009';
+
+const autocompleteCache = new BoundedTtlCache<AddressSuggestion[]>({
+  maxEntries: 500,
+  defaultTtlMs: 15 * 60_000,
+});
+const refIdCache = new BoundedTtlCache<GeocodeResult>({
+  maxEntries: 500,
+  defaultTtlMs: 30 * 60_000,
+});
+
+// Serialized queue enforcing Nominatim's 1 req/sec rate limit across concurrent callers
+let nominatimQueue: Promise<void> = Promise.resolve();
+let lastNominatimRequestAt = 0;
 
 const normalizeAddress = (address: string) =>
   address
@@ -58,6 +73,24 @@ const buildAddressKey = (address: string) =>
   createHash('sha256').update(normalizeAddress(address)).digest('hex');
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const scheduleNominatimSlot = async () => {
+  const prev = nominatimQueue;
+  let release!: () => void;
+  nominatimQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    const elapsed = Date.now() - lastNominatimRequestAt;
+    if (elapsed < 1_100) {
+      await sleep(1_100 - elapsed);
+    }
+    lastNominatimRequestAt = Date.now();
+  } finally {
+    release();
+  }
+};
 
 const buildQueryAddress = (address: string) => {
   const normalized = address.trim();
@@ -88,22 +121,25 @@ export class GeocodingService {
     const normalizedText = text.trim();
     if (normalizedText.length < 2) return [];
 
-    const url = new URL('https://maps.vietmap.vn/api/autocomplete/v4');
-    url.searchParams.set('apikey', assertVietMapApiKey());
-    url.searchParams.set('text', normalizedText);
-    url.searchParams.set('focus', VIETMAP_DEFAULT_FOCUS);
-    url.searchParams.set('display_type', '6');
+    const cacheKey = normalizeAddress(normalizedText);
+    return autocompleteCache.getOrSet(cacheKey, async () => {
+      const url = new URL('https://maps.vietmap.vn/api/autocomplete/v4');
+      url.searchParams.set('apikey', assertVietMapApiKey());
+      url.searchParams.set('text', normalizedText);
+      url.searchParams.set('focus', VIETMAP_DEFAULT_FOCUS);
+      url.searchParams.set('display_type', '6');
 
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`Không thể lấy gợi ý địa chỉ từ VietMap (${response.status})`);
-    }
+      const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      if (!response.ok) {
+        throw new Error(`Không thể lấy gợi ý địa chỉ từ VietMap (${response.status})`);
+      }
 
-    const results = (await response.json()) as VietMapSuggestion[];
-    return (Array.isArray(results) ? results : [])
-      .map(normalizeVietMapSuggestion)
-      .filter((item): item is AddressSuggestion => Boolean(item))
-      .slice(0, 8);
+      const results = (await response.json()) as VietMapSuggestion[];
+      return (Array.isArray(results) ? results : [])
+        .map(normalizeVietMapSuggestion)
+        .filter((item): item is AddressSuggestion => Boolean(item))
+        .slice(0, 8);
+    });
   }
 
   static async resolveVietMapPlace(refId: string): Promise<GeocodeResult> {
@@ -112,11 +148,16 @@ export class GeocodingService {
       throw new Error('Thiếu mã địa chỉ VietMap');
     }
 
+    const memCached = refIdCache.get(normalizedRefId);
+    if (memCached) {
+      return { ...memCached, cached: true };
+    }
+
     const url = new URL('https://maps.vietmap.vn/api/place/v4');
     url.searchParams.set('apikey', assertVietMapApiKey());
     url.searchParams.set('refid', normalizedRefId);
 
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     if (!response.ok) {
       throw new Error(`Không thể lấy tọa độ từ VietMap (${response.status})`);
     }
@@ -131,29 +172,52 @@ export class GeocodingService {
 
     const displayName = result.display || [result.name, result.address].filter(Boolean).join(' ') || normalizedRefId;
     const addressKey = buildAddressKey(displayName);
+    const nowIso = new Date().toISOString();
 
-    await supabaseService.from('geocode_cache').upsert(
-      {
-        address_key: addressKey,
-        query_address: displayName,
-        display_name: displayName,
-        latitude,
-        longitude,
-        provider: 'vietmap',
-        raw_result: result,
-        last_used_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
+    // Omit heavy unused raw_result JSONB to protect Supabase Free Plan 500 MB DB limit
+    void withPgFallback(
+      async () => {
+        await pgQuery(
+          `INSERT INTO public.geocode_cache (address_key, query_address, display_name, latitude, longitude, provider, raw_result, last_used_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, 'vietmap', NULL, $6, $6)
+           ON CONFLICT (address_key) DO UPDATE SET
+             display_name = EXCLUDED.display_name,
+             latitude = EXCLUDED.latitude,
+             longitude = EXCLUDED.longitude,
+             provider = 'vietmap',
+             last_used_at = EXCLUDED.last_used_at,
+             updated_at = EXCLUDED.updated_at`,
+          [addressKey, displayName, displayName, latitude, longitude, nowIso]
+        );
       },
-      { onConflict: 'address_key' },
-    );
+      async () => {
+        await supabaseService.from('geocode_cache').upsert(
+          {
+            address_key: addressKey,
+            query_address: displayName,
+            display_name: displayName,
+            latitude,
+            longitude,
+            provider: 'vietmap',
+            raw_result: null,
+            last_used_at: nowIso,
+            updated_at: nowIso,
+          },
+          { onConflict: 'address_key' },
+        );
+      },
+      'geocode.upsertVietMap'
+    ).catch(() => {});
 
-    return {
+    const resolved: GeocodeResult = {
       latitude,
       longitude,
       displayName,
       provider: 'vietmap',
       cached: false,
     };
+    refIdCache.set(normalizedRefId, resolved);
+    return resolved;
   }
 
   static async geocodeAddress(address: string): Promise<GeocodeResult> {
@@ -163,37 +227,58 @@ export class GeocodingService {
     }
 
     const addressKey = buildAddressKey(normalizedAddress);
-    const { data: cached, error: cacheError } = await supabaseService
-      .from('geocode_cache')
-      .select('latitude, longitude, display_name, hit_count')
-      .eq('address_key', addressKey)
-      .maybeSingle();
-
-    if (cacheError) throw cacheError;
+    const cached = await withPgFallback(
+      async () => {
+        const { rows } = await pgQuery(
+          `SELECT latitude, longitude, display_name, provider
+           FROM public.geocode_cache
+           WHERE address_key = $1
+           LIMIT 1`,
+          [addressKey]
+        );
+        return rows[0] || null;
+      },
+      async () => {
+        const { data, error: cacheError } = await supabaseService
+          .from('geocode_cache')
+          .select('latitude, longitude, display_name, provider')
+          .eq('address_key', addressKey)
+          .maybeSingle();
+        if (cacheError) throw cacheError;
+        return data;
+      },
+      'geocode.lookup'
+    );
 
     if (cached?.latitude !== null && cached?.longitude !== null && cached?.latitude !== undefined && cached?.longitude !== undefined) {
-      await supabaseService
-        .from('geocode_cache')
-        .update({
-          hit_count: Number(cached.hit_count || 0) + 1,
-          last_used_at: new Date().toISOString(),
-        })
-        .eq('address_key', addressKey);
+      // Fire-and-forget atomic hit_count touch (does not block read response)
+      const nowIso = new Date().toISOString();
+      void withPgFallback(
+        async () => {
+          await pgQuery(
+            `UPDATE public.geocode_cache SET hit_count = COALESCE(hit_count, 0) + 1, last_used_at = $2 WHERE address_key = $1`,
+            [addressKey, nowIso]
+          );
+        },
+        async () => {
+          await supabaseService
+            .from('geocode_cache')
+            .update({ last_used_at: nowIso })
+            .eq('address_key', addressKey);
+        },
+        'geocode.touch'
+      ).catch(() => {});
 
       return {
         latitude: Number(cached.latitude),
         longitude: Number(cached.longitude),
         displayName: cached.display_name || address,
-        provider: 'nominatim',
+        provider: cached.provider === 'vietmap' ? 'vietmap' : 'nominatim',
         cached: true,
       };
     }
 
-    const elapsed = Date.now() - lastNominatimRequestAt;
-    if (elapsed < 1_100) {
-      await sleep(1_100 - elapsed);
-    }
-    lastNominatimRequestAt = Date.now();
+    await scheduleNominatimSlot();
 
     const queryAddress = buildQueryAddress(address);
     const url = new URL('https://nominatim.openstreetmap.org/search');
@@ -208,6 +293,7 @@ export class GeocodingService {
         'User-Agent': `BanrauDriverMap/1.0 (${env.CLIENT_URL})`,
         'Accept-Language': 'vi,en',
       },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -224,21 +310,40 @@ export class GeocodingService {
     }
 
     const displayName = first.display_name || queryAddress;
+    const nowIso = new Date().toISOString();
 
-    await supabaseService.from('geocode_cache').upsert(
-      {
-        address_key: addressKey,
-        query_address: queryAddress,
-        display_name: displayName,
-        latitude,
-        longitude,
-        provider: 'nominatim',
-        raw_result: first,
-        last_used_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
+    void withPgFallback(
+      async () => {
+        await pgQuery(
+          `INSERT INTO public.geocode_cache (address_key, query_address, display_name, latitude, longitude, provider, raw_result, last_used_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, 'nominatim', NULL, $6, $6)
+           ON CONFLICT (address_key) DO UPDATE SET
+             display_name = EXCLUDED.display_name,
+             latitude = EXCLUDED.latitude,
+             longitude = EXCLUDED.longitude,
+             last_used_at = EXCLUDED.last_used_at,
+             updated_at = EXCLUDED.updated_at`,
+          [addressKey, queryAddress, displayName, latitude, longitude, nowIso]
+        );
       },
-      { onConflict: 'address_key' },
-    );
+      async () => {
+        await supabaseService.from('geocode_cache').upsert(
+          {
+            address_key: addressKey,
+            query_address: queryAddress,
+            display_name: displayName,
+            latitude,
+            longitude,
+            provider: 'nominatim',
+            raw_result: null,
+            last_used_at: nowIso,
+            updated_at: nowIso,
+          },
+          { onConflict: 'address_key' },
+        );
+      },
+      'geocode.upsertNominatim'
+    ).catch(() => {});
 
     return {
       latitude,

@@ -1,5 +1,21 @@
 import type { UserPayload } from '../types';
 import { supabaseService } from '../config/supabase';
+import { pgQuery, withPgFallback } from '../config/db';
+import { BoundedTtlCache } from './memoryCache';
+
+const DRIVER_SCOPE_CACHE_TTL = 2 * 60 * 1000;
+const driverScopeCache = new BoundedTtlCache<DriverScope>({
+  maxEntries: 300,
+  defaultTtlMs: DRIVER_SCOPE_CACHE_TTL,
+});
+
+export const invalidateDriverScopeCache = (userId?: string) => {
+  if (userId) {
+    driverScopeCache.delete(userId);
+  } else {
+    driverScopeCache.clear();
+  }
+};
 
 export function goodsScopeFullAccess(role: string | undefined): boolean {
   if (!role) return false;
@@ -36,24 +52,66 @@ export function deliveryOrderBypassesGoodsScope(row: { status?: string | null } 
 export type DriverScope = { plates: Set<string>; vehicleIds: Set<string> };
 
 export async function fetchDriverScopeForUser(userId: string): Promise<DriverScope> {
-  const { data, error } = await supabaseService
-    .from('vehicles')
-    .select('id, license_plate')
-    .or(`driver_id.eq.${userId},in_charge_id.eq.${userId}`);
-  if (error) throw error;
-  const plates = new Set<string>();
-  const vehicleIds = new Set<string>();
-  (data || []).forEach((v: any) => {
-    if (v.id) vehicleIds.add(v.id);
-    const np = normalizePlate(v.license_plate);
-    if (np) plates.add(np);
-  });
-  return { plates, vehicleIds };
+  return driverScopeCache.getOrSet(userId, () =>
+    withPgFallback(
+      async () => {
+        const { rows } = await pgQuery<{ id: string; license_plate: string | null }>(
+          `SELECT id, license_plate
+           FROM public.vehicles
+           WHERE deleted_at IS NULL AND (driver_id = $1 OR in_charge_id = $1)`,
+          [userId]
+        );
+        const plates = new Set<string>();
+        const vehicleIds = new Set<string>();
+        for (const v of rows) {
+          if (v.id) vehicleIds.add(v.id);
+          const np = normalizePlate(v.license_plate);
+          if (np) plates.add(np);
+        }
+        return { plates, vehicleIds };
+      },
+      async () => {
+        const { data, error } = await supabaseService
+          .from('vehicles')
+          .select('id, license_plate')
+          .or(`driver_id.eq.${userId},in_charge_id.eq.${userId}`);
+        if (error) throw error;
+        const plates = new Set<string>();
+        const vehicleIds = new Set<string>();
+        (data || []).forEach((v: any) => {
+          if (v.id) vehicleIds.add(v.id);
+          const np = normalizePlate(v.license_plate);
+          if (np) plates.add(np);
+        });
+        return { plates, vehicleIds };
+      },
+      'goodsScope.fetchDriverScope'
+    )
+  );
 }
 
 function plateInScope(plate: string | undefined | null, plates: Set<string>): boolean {
   const n = normalizePlate(plate);
   return Boolean(n && plates.has(n));
+}
+
+function deliveryVehiclesMatchDriver(
+  deliveryVehicles: any[] | null | undefined,
+  actorId: string,
+  normalizedActorName: string,
+  scope: DriverScope
+): boolean {
+  if (!deliveryVehicles?.length) return false;
+  for (const dv of deliveryVehicles) {
+    if (dv.driver_id === actorId) return true;
+    if (dv.vehicle_id && scope.vehicleIds.has(dv.vehicle_id)) return true;
+    if (plateInScope(dv.vehicles?.license_plate, scope.plates)) return true;
+    if (normalizedActorName) {
+      const pfn = normalizePersonName(dv.profiles?.full_name);
+      if (pfn && normalizedActorName === pfn) return true;
+    }
+  }
+  return false;
 }
 
 function importLikeRowMatchesDriver(
@@ -67,17 +125,13 @@ function importLikeRowMatchesDriver(
 ): boolean {
   if (plateInScope(row.license_plate, scope.plates)) return true;
   const an = normalizePersonName(actor.full_name);
-  const dn = normalizePersonName(row.driver_name);
-  if (an && dn && an === dn) return true;
+  if (an) {
+    const dn = normalizePersonName(row.driver_name);
+    if (dn && an === dn) return true;
+  }
 
   for (const d of row.delivery_orders || []) {
-    for (const dv of d.delivery_vehicles || []) {
-      if (dv.driver_id === actor.id) return true;
-      if (dv.vehicle_id && scope.vehicleIds.has(dv.vehicle_id)) return true;
-      if (plateInScope(dv.vehicles?.license_plate, scope.plates)) return true;
-      const pfn = normalizePersonName(dv.profiles?.full_name);
-      if (an && pfn && an === pfn) return true;
-    }
+    if (deliveryVehiclesMatchDriver(d.delivery_vehicles, actor.id, an, scope)) return true;
   }
   return false;
 }
@@ -93,10 +147,9 @@ export function importOrderRowMatchesGoodsScope(
   const isDriver = goodsScopeIsDriverRole(actor.role);
   if (!isStaff && !isDriver) return true;
 
-  let ok = false;
-  if (isStaff && row.received_by === actor.id) ok = true;
-  if (isDriver && driverScope && importLikeRowMatchesDriver(row, actor, driverScope)) ok = true;
-  return ok;
+  if (isStaff && row.received_by === actor.id) return true;
+  if (isDriver && driverScope && importLikeRowMatchesDriver(row, actor, driverScope)) return true;
+  return false;
 }
 
 /** Đơn giao (delivery_orders + nested import/veg + delivery_vehicles). */
@@ -111,22 +164,17 @@ export function deliveryOrderRowMatchesGoodsScope(
   const isDriver = goodsScopeIsDriverRole(actor.role);
   if (!isStaff && !isDriver) return true;
 
-  const io = row.import_orders;
-  const vo = row.vegetable_orders;
-  const src = io || vo;
+  const src = row.import_orders || row.vegetable_orders;
 
-  let ok = false;
-  if (isStaff && src?.received_by === actor.id) ok = true;
+  if (isStaff && src?.received_by === actor.id) return true;
 
   if (isDriver && driverScope) {
-    const synthetic = {
-      license_plate: src?.license_plate,
-      driver_name: src?.driver_name,
-      delivery_orders: [{ delivery_vehicles: row.delivery_vehicles || [] }],
-    };
-    if (importLikeRowMatchesDriver(synthetic, actor, driverScope)) ok = true;
+    if (plateInScope(src?.license_plate, driverScope.plates)) return true;
+    const an = normalizePersonName(actor.full_name);
+    if (an && normalizePersonName(src?.driver_name) === an) return true;
+    if (deliveryVehiclesMatchDriver(row.delivery_vehicles, actor.id, an, driverScope)) return true;
   }
-  return ok;
+  return false;
 }
 
 /** Phiếu xuất: cần meta delivery tương ứng product_id. */

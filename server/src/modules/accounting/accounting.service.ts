@@ -1,4 +1,5 @@
 import { supabaseService } from '../../config/supabase';
+import { pgQuery, withPgFallback } from '../../config/db';
 
 export type VehicleDebtCustomerType = 'loyal' | 'grocery_non_loyal';
 
@@ -74,30 +75,54 @@ export class AccountingService {
   }
 
   static async getRevenueByDate(from: string, to: string) {
-    const { data: stdData, error: stdError } = await supabaseService
-      .from('import_orders')
-      .select('total_amount, order_date')
-      .gte('order_date', from)
-      .lte('order_date', to);
-    if (stdError) throw stdError;
+    return withPgFallback(
+      async () => {
+        const { rows } = await pgQuery<{ order_date: string; total: string }>(
+          `SELECT order_date::text AS order_date, SUM(total_amount) AS total
+           FROM (
+             SELECT order_date, total_amount FROM public.import_orders
+             WHERE deleted_at IS NULL AND order_date >= $1 AND order_date <= $2
+             UNION ALL
+             SELECT order_date, total_amount FROM public.vegetable_orders
+             WHERE deleted_at IS NULL AND order_date >= $1 AND order_date <= $2
+           ) combined
+           GROUP BY order_date
+           ORDER BY order_date ASC`,
+          [from, to]
+        );
+        const aggregation: Record<string, number> = {};
+        for (const row of rows) {
+          aggregation[row.order_date] = Number(row.total || 0);
+        }
+        return aggregation;
+      },
+      async () => {
+        const [stdRes, vegRes] = await Promise.all([
+          supabaseService
+            .from('import_orders')
+            .select('total_amount, order_date')
+            .is('deleted_at', null)
+            .gte('order_date', from)
+            .lte('order_date', to),
+          supabaseService
+            .from('vegetable_orders')
+            .select('total_amount, order_date')
+            .is('deleted_at', null)
+            .gte('order_date', from)
+            .lte('order_date', to),
+        ]);
+        if (stdRes.error) throw stdRes.error;
+        if (vegRes.error) throw vegRes.error;
 
-    const { data: vegData, error: vegError } = await supabaseService
-      .from('vegetable_orders')
-      .select('total_amount, order_date')
-      .gte('order_date', from)
-      .lte('order_date', to);
-    if (vegError) throw vegError;
-
-    const data = [...(stdData || []), ...(vegData || [])];
-
-    // Aggregating locally for simplicity, or use RPC for large datasets
-    const aggregation = data?.reduce((acc: any, curr: any) => {
-      const date = curr.order_date;
-      acc[date] = (acc[date] || 0) + Number(curr.total_amount);
-      return acc;
-    }, {});
-
-    return aggregation;
+        const data = [...(stdRes.data || []), ...(vegRes.data || [])];
+        return data.reduce((acc: any, curr: any) => {
+          const date = curr.order_date;
+          acc[date] = (acc[date] || 0) + Number(curr.total_amount);
+          return acc;
+        }, {});
+      },
+      'accounting.getRevenueByDate'
+    );
   }
 
   static async getRevenueByVehicle(date: string) {
@@ -359,10 +384,16 @@ export class AccountingService {
   ): Promise<VehicleDebtPaymentRow[]> {
     if (!items || items.length === 0) throw new Error('Vui lòng chọn ít nhất 1 đơn');
 
+    // Bounded concurrency of 4 cuts multi-item latency ~4x while avoiding DB pool saturation on Render Free
     const results: VehicleDebtPaymentRow[] = [];
-    for (const item of items) {
-      const { delivery_vehicle_id, ...payload } = item;
-      results.push(await this.recordVehicleDebtPayment(delivery_vehicle_id, payload, userId));
+    for (let i = 0; i < items.length; i += 4) {
+      const chunk = items.slice(i, i + 4);
+      const batchResults = await Promise.all(
+        chunk.map(({ delivery_vehicle_id, ...payload }) =>
+          this.recordVehicleDebtPayment(delivery_vehicle_id, payload, userId)
+        )
+      );
+      results.push(...batchResults);
     }
     return results;
   }
@@ -424,8 +455,74 @@ export class AccountingService {
       if (ledgerError) console.error('Failed to adjust customer debt ledger for payment edit', ledgerError);
     }
 
-    const rows = await this.getVehicleDebtPayments('grocery_non_loyal');
-    return rows.find((row) => row.id === paymentId) || (await this.getVehicleDebtPayments('loyal')).find((row) => row.id === paymentId) as VehicleDebtPaymentRow;
+    const { data: updatedPayment, error: fetchUpdatedError } = await supabaseService
+      .from('payment_collections')
+      .select(`
+        id,
+        delivery_vehicle_id,
+        delivery_order_id,
+        expected_amount,
+        collected_amount,
+        collected_at,
+        notes,
+        vehicles ( id, license_plate ),
+        drivers:profiles!payment_collections_driver_id_fkey(id, full_name),
+        receivers:profiles!payment_collections_receiver_id_fkey(id, full_name),
+        delivery_orders!inner (
+          unit_price,
+          product_name,
+          delivery_vehicles ( id, assigned_quantity ),
+          import_orders!inner (
+            id,
+            order_code,
+            customer_id,
+            receiver_name,
+            customers!import_orders_customer_id_fkey(id, name, is_loyal)
+          )
+        )
+      `)
+      .eq('id', paymentId)
+      .single();
+
+    if (fetchUpdatedError) throw fetchUpdatedError;
+    return this.mapVehicleDebtPaymentRow(updatedPayment) as VehicleDebtPaymentRow;
+  }
+
+  private static mapVehicleDebtPaymentRow(
+    payment: any,
+    customerType?: VehicleDebtCustomerType
+  ): VehicleDebtPaymentRow | null {
+    const deliveryOrder = Array.isArray(payment.delivery_orders) ? payment.delivery_orders[0] : payment.delivery_orders;
+    const importOrder = Array.isArray(deliveryOrder?.import_orders) ? deliveryOrder.import_orders[0] : deliveryOrder?.import_orders;
+    const customer = Array.isArray(importOrder?.customers) ? importOrder.customers[0] : importOrder?.customers;
+    const isLoyal = customer?.is_loyal === true;
+    if (customerType === 'loyal' && !isLoyal) return null;
+    if (customerType === 'grocery_non_loyal' && isLoyal) return null;
+
+    const deliveryVehicles = Array.isArray(deliveryOrder?.delivery_vehicles) ? deliveryOrder.delivery_vehicles : [];
+    const matchedVehicle = deliveryVehicles.find((item: any) => item.id === payment.delivery_vehicle_id) || deliveryVehicles[0];
+    const quantityMatch = String(payment.notes || '').match(/SL\s+([0-9.,]+)/i);
+    const unitPriceMatch = String(payment.notes || '').match(/Đơn giá\s+([0-9.,]+)/i);
+    const quantity = quantityMatch ? Number(quantityMatch[1].replace(/,/g, '')) : Number(matchedVehicle?.assigned_quantity || 0);
+    const unitPrice = unitPriceMatch ? Number(unitPriceMatch[1].replace(/,/g, '')) : Number(deliveryOrder?.unit_price || 0);
+
+    return {
+      id: payment.id,
+      delivery_vehicle_id: payment.delivery_vehicle_id,
+      delivery_order_id: payment.delivery_order_id,
+      order_code: importOrder?.order_code,
+      product_name: deliveryOrder?.product_name,
+      customer: customer ? { id: customer.id || importOrder?.customer_id, name: customer.name || importOrder?.receiver_name } : null,
+      vehicle: { id: payment.vehicles?.id, license_plate: payment.vehicles?.license_plate },
+      driver: { id: payment.drivers?.id, full_name: payment.drivers?.full_name },
+      entered_by: payment.receivers ? { id: payment.receivers?.id, full_name: payment.receivers?.full_name } : null,
+      paid_at: payment.collected_at,
+      quantity,
+      unit_price: unitPrice,
+      paid_amount: Number(payment.collected_amount || 0),
+      expected_amount: Number(payment.expected_amount || 0),
+      notes: payment.notes,
+    };
   }
 
   static async getVehicleDebtPayments(customerType: VehicleDebtCustomerType): Promise<VehicleDebtPaymentRow[]> {
@@ -474,39 +571,7 @@ export class AccountingService {
     if (error) throw error;
 
     return (data || [])
-      .map((payment: any): VehicleDebtPaymentRow | null => {
-        const deliveryOrder = Array.isArray(payment.delivery_orders) ? payment.delivery_orders[0] : payment.delivery_orders;
-        const importOrder = Array.isArray(deliveryOrder?.import_orders) ? deliveryOrder.import_orders[0] : deliveryOrder?.import_orders;
-        const customer = Array.isArray(importOrder?.customers) ? importOrder.customers[0] : importOrder?.customers;
-        const isLoyal = customer?.is_loyal === true;
-        if (customerType === 'loyal' && !isLoyal) return null;
-        if (customerType === 'grocery_non_loyal' && isLoyal) return null;
-
-        const deliveryVehicles = Array.isArray(deliveryOrder?.delivery_vehicles) ? deliveryOrder.delivery_vehicles : [];
-        const matchedVehicle = deliveryVehicles.find((item: any) => item.id === payment.delivery_vehicle_id) || deliveryVehicles[0];
-        const quantityMatch = String(payment.notes || '').match(/SL\s+([0-9.,]+)/i);
-        const unitPriceMatch = String(payment.notes || '').match(/Đơn giá\s+([0-9.,]+)/i);
-        const quantity = quantityMatch ? Number(quantityMatch[1].replace(/,/g, '')) : Number(matchedVehicle?.assigned_quantity || 0);
-        const unitPrice = unitPriceMatch ? Number(unitPriceMatch[1].replace(/,/g, '')) : Number(deliveryOrder?.unit_price || 0);
-
-        return {
-          id: payment.id,
-          delivery_vehicle_id: payment.delivery_vehicle_id,
-          delivery_order_id: payment.delivery_order_id,
-          order_code: importOrder?.order_code,
-          product_name: deliveryOrder?.product_name,
-          customer: customer ? { id: customer.id || importOrder?.customer_id, name: customer.name || importOrder?.receiver_name } : null,
-          vehicle: { id: payment.vehicles?.id, license_plate: payment.vehicles?.license_plate },
-          driver: { id: payment.drivers?.id, full_name: payment.drivers?.full_name },
-          entered_by: payment.receivers ? { id: payment.receivers?.id, full_name: payment.receivers?.full_name } : null,
-          paid_at: payment.collected_at,
-          quantity,
-          unit_price: unitPrice,
-          paid_amount: Number(payment.collected_amount || 0),
-          expected_amount: Number(payment.expected_amount || 0),
-          notes: payment.notes,
-        };
-      })
+      .map((payment: any): VehicleDebtPaymentRow | null => this.mapVehicleDebtPaymentRow(payment, customerType))
       .filter((row): row is VehicleDebtPaymentRow => row !== null);
   }
 

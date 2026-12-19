@@ -1,17 +1,37 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt, { type JwtPayload } from 'jsonwebtoken';
 import { supabaseService } from '../config/supabase';
+import { pgQuery, withPgFallback } from '../config/db';
 import { env } from '../config/env';
 import { errorResponse } from '../utils/response';
+import { BoundedTtlCache } from '../utils/memoryCache';
 import { UserPayload, Role } from '../types';
 
-const profileCache = new Map<string, { profile: any; timestamp: number }>();
-const userRoleKeysCache = new Map<string, { keys: string[]; timestamp: number }>();
-let lockScheduleCache: { schedules: LockScheduleItem[]; timestamp: number } | null = null;
 const CACHE_TTL = 5 * 60 * 1000;
+const profileCache = new BoundedTtlCache<any>({ maxEntries: 500, defaultTtlMs: CACHE_TTL });
+const userRoleKeysCache = new BoundedTtlCache<string[]>({ maxEntries: 500, defaultTtlMs: CACHE_TTL });
+const lockScheduleCache = new BoundedTtlCache<LockScheduleItem[]>({ maxEntries: 4, defaultTtlMs: CACHE_TTL });
+
+const vnTimeFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Asia/Ho_Chi_Minh',
+  hour12: false,
+  hour: '2-digit',
+  minute: '2-digit',
+  weekday: 'short',
+});
+
+const DAY_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
 
 export const invalidateLockScheduleCache = () => {
-  lockScheduleCache = null;
+  lockScheduleCache.clear();
 };
 
 export const invalidateAuthUserCache = (userId?: string) => {
@@ -42,30 +62,14 @@ const toMinutes = (value: string): number | null => {
 };
 
 const getVietnamTime = () => {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Ho_Chi_Minh',
-    hour12: false,
-    hour: '2-digit',
-    minute: '2-digit',
-    weekday: 'short',
-  }).formatToParts(new Date());
+  const parts = vnTimeFormatter.formatToParts(new Date());
 
   const weekday = parts.find((p) => p.type === 'weekday')?.value;
   const hour = Number(parts.find((p) => p.type === 'hour')?.value || '0');
   const minute = Number(parts.find((p) => p.type === 'minute')?.value || '0');
 
-  const dayMap: Record<string, number> = {
-    Sun: 0,
-    Mon: 1,
-    Tue: 2,
-    Wed: 3,
-    Thu: 4,
-    Fri: 5,
-    Sat: 6,
-  };
-
   return {
-    day: dayMap[weekday || 'Sun'] ?? 0,
+    day: DAY_MAP[weekday || 'Sun'] ?? 0,
     minuteOfDay: hour * 60 + minute,
   };
 };
@@ -107,63 +111,100 @@ const getScheduleRoleAliases = (roleKey: string): string[] => {
   return Array.from(aliases);
 };
 
-const getUserRoleKeys = async (userId: string, fallbackRole: Role): Promise<string[]> => {
-  const now = Date.now();
-  const cached = userRoleKeysCache.get(userId);
-  if (cached && now - cached.timestamp < CACHE_TTL) {
-    return cached.keys.length > 0 ? cached.keys : [fallbackRole];
-  }
+const fetchUserRoleKeysFromDb = async (userId: string): Promise<string[]> =>
+  withPgFallback(
+    async () => {
+      const { rows } = await pgQuery<{ role_key: string }>(
+        `SELECT DISTINCT ar.role_key
+         FROM public.app_user_roles aur
+         INNER JOIN public.app_roles ar ON ar.id = aur.role_id
+         WHERE aur.user_id = $1 AND ar.is_active = true`,
+        [userId]
+      );
+      return rows.map((r) => r.role_key).filter(Boolean);
+    },
+    async () => {
+      const { data, error } = await supabaseService
+        .from('app_user_roles')
+        .select('app_roles!inner(role_key, is_active)')
+        .eq('user_id', userId)
+        .eq('app_roles.is_active', true);
 
-  const { data, error } = await supabaseService
-    .from('app_user_roles')
-    .select('app_roles!inner(role_key, is_active)')
-    .eq('user_id', userId)
-    .eq('app_roles.is_active', true);
-
-  if (error) return [fallbackRole];
-
-  const assignedKeys = Array.from(
-    new Set(
-      (data || [])
-        .map((row: any) => row.app_roles?.role_key)
-        .filter(Boolean) as string[]
-    )
+      if (error) return [];
+      return Array.from(
+        new Set(
+          (data || [])
+            .map((row: any) => row.app_roles?.role_key)
+            .filter(Boolean) as string[]
+        )
+      );
+    },
+    'auth.getUserRoleKeys'
   );
 
-  userRoleKeysCache.set(userId, { keys: assignedKeys, timestamp: now });
-  if (assignedKeys.length > 0) return assignedKeys;
-  return [fallbackRole];
+const getUserRoleKeys = async (userId: string, fallbackRole: Role): Promise<string[]> => {
+  const keys = await userRoleKeysCache.getOrSet(userId, () => fetchUserRoleKeysFromDb(userId));
+  return keys.length > 0 ? keys : [fallbackRole];
 };
 
-const getLockSchedules = async (): Promise<LockScheduleItem[]> => {
-  const now = Date.now();
-  if (lockScheduleCache && now - lockScheduleCache.timestamp < CACHE_TTL) {
-    return lockScheduleCache.schedules;
+const parseLockScheduleValue = (rawValue: unknown): LockScheduleItem[] => {
+  if (!rawValue) return [];
+  try {
+    const parsedValue = typeof rawValue === 'string' ? JSON.parse(rawValue) : rawValue;
+    return Array.isArray((parsedValue as any)?.schedules) ? (parsedValue as any).schedules : [];
+  } catch {
+    return [];
   }
-
-  const { data, error } = await supabaseService
-    .from('general_settings')
-    .select('setting_value')
-    .eq('setting_key', 'system_lock_schedule')
-    .limit(1)
-    .maybeSingle();
-
-  if (error) return [];
-
-  let schedules: LockScheduleItem[] = [];
-  if (data?.setting_value) {
-    const rawValue = data.setting_value;
-    try {
-      const parsedValue = typeof rawValue === 'string' ? JSON.parse(rawValue) : rawValue;
-      schedules = Array.isArray(parsedValue?.schedules) ? parsedValue.schedules : [];
-    } catch {
-      schedules = [];
-    }
-  }
-
-  lockScheduleCache = { schedules, timestamp: now };
-  return schedules;
 };
+
+const fetchLockSchedulesFromDb = async (): Promise<LockScheduleItem[]> =>
+  withPgFallback(
+    async () => {
+      const { rows } = await pgQuery<{ setting_value: unknown }>(
+        `SELECT setting_value FROM public.general_settings WHERE setting_key = 'system_lock_schedule' LIMIT 1`
+      );
+      return parseLockScheduleValue(rows[0]?.setting_value);
+    },
+    async () => {
+      const { data, error } = await supabaseService
+        .from('general_settings')
+        .select('setting_value')
+        .eq('setting_key', 'system_lock_schedule')
+        .limit(1)
+        .maybeSingle();
+
+      if (error) return [];
+      return parseLockScheduleValue(data?.setting_value);
+    },
+    'auth.getLockSchedules'
+  );
+
+const getLockSchedules = async (): Promise<LockScheduleItem[]> =>
+  lockScheduleCache.getOrSet('system_lock_schedule', fetchLockSchedulesFromDb);
+
+const fetchProfileFromDb = async (userId: string): Promise<any | null> =>
+  withPgFallback(
+    async () => {
+      const { rows } = await pgQuery(
+        `SELECT role, full_name, email, personal_email, avatar_url
+         FROM public.profiles
+         WHERE id = $1
+         LIMIT 1`,
+        [userId]
+      );
+      return rows[0] || null;
+    },
+    async () => {
+      const { data, error } = await supabaseService
+        .from('profiles')
+        .select('role, full_name, email, personal_email, avatar_url')
+        .eq('id', userId)
+        .single();
+      if (error || !data) return null;
+      return data;
+    },
+    'auth.getProfile'
+  );
 
 const shouldDenyByLockSchedule = async (userId: string, profileRole: Role): Promise<boolean> => {
   if (profileRole === 'admin') return false;
@@ -214,28 +255,36 @@ export const authMiddleware = async (req: Request, res: Response, next: NextFunc
       return res.status(401).json(errorResponse('Invalid or expired token', 'UNAUTHORIZED'));
     }
 
-    const now = Date.now();
-    let profile: any = null;
     const cachedProfile = profileCache.get(userId);
+    let profile: any;
+    let isTimeLocked = false;
 
-    if (cachedProfile && now - cachedProfile.timestamp < CACHE_TTL) {
-      profile = cachedProfile.profile;
+    if (cachedProfile) {
+      profile = cachedProfile;
+      isTimeLocked = await shouldDenyByLockSchedule(userId, profile.role as Role);
     } else {
-      const { data, error: profileError } = await supabaseService
-        .from('profiles')
-        .select('role, full_name, email, personal_email, avatar_url')
-        .eq('id', userId)
-        .single();
+      // Warm lock schedules in parallel with profile fetch on cold auth cache miss
+      const [fetchedProfile] = await Promise.all([
+        profileCache.getOrSet(userId, async () => {
+          const row = await fetchProfileFromDb(userId);
+          if (!row) throw new Error('USER_PROFILE_NOT_FOUND');
+          return row;
+        }),
+        getLockSchedules().catch(() => [] as LockScheduleItem[]),
+      ]).catch((err) => {
+        if (err?.message === 'USER_PROFILE_NOT_FOUND') return [null];
+        throw err;
+      });
 
-      if (profileError || !data) {
+      if (!fetchedProfile) {
+        profileCache.delete(userId);
         return res.status(401).json(errorResponse('User profile not found', 'UNAUTHORIZED'));
       }
 
-      profile = data;
-      profileCache.set(userId, { profile: data, timestamp: now });
+      profile = fetchedProfile;
+      isTimeLocked = await shouldDenyByLockSchedule(userId, profile.role as Role);
     }
 
-    const isTimeLocked = await shouldDenyByLockSchedule(userId, profile.role as Role);
     if (isTimeLocked) {
       return res.status(403).json(errorResponse('Ngoài khung giờ truy cập hệ thống', 'TIME_LOCKED'));
     }

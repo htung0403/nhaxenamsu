@@ -1,7 +1,17 @@
 import { supabaseService } from '../../config/supabase';
 import { Role } from '../../types';
 import { invalidateAuthUserCache } from '../../middlewares/auth';
-import { invalidateRolePermissionCache } from '../../middlewares/role';
+import { getCachedEffectivePagePaths, invalidateRolePermissionCache } from '../../middlewares/role';
+import { BoundedTtlCache } from '../../utils/memoryCache';
+
+const CATALOG_CACHE_TTL = 5 * 60 * 1000;
+const permissionsCatalogCache = new BoundedTtlCache<any[]>({ maxEntries: 4, defaultTtlMs: CATALOG_CACHE_TTL });
+const rolesCatalogCache = new BoundedTtlCache<any[]>({ maxEntries: 4, defaultTtlMs: CATALOG_CACHE_TTL });
+
+const invalidateCatalogCache = () => {
+  permissionsCatalogCache.clear();
+  rolesCatalogCache.clear();
+};
 
 const slugify = (value: string) =>
   value
@@ -14,73 +24,37 @@ const slugify = (value: string) =>
     .replace(/\s+/g, '_');
 
 export class RolesService {
-  private static async getPagePathsByRoleIds(roleIds: string[]) {
-    if (!roleIds.length) return [] as string[];
-
-    const { data: rolePermissions, error: rolePermissionsError } = await supabaseService
-      .from('app_role_permissions')
-      .select('permission_id')
-      .in('role_id', roleIds);
-
-    if (rolePermissionsError) throw rolePermissionsError;
-
-    const permissionIds = (rolePermissions || []).map((item) => item.permission_id).filter(Boolean);
-    if (!permissionIds.length) return [] as string[];
-
-    const { data: permissions, error: permissionsError } = await supabaseService
-      .from('app_permissions')
-      .select('page_path')
-      .in('id', permissionIds)
-      .eq('is_active', true);
-
-    if (permissionsError) throw permissionsError;
-
-    return Array.from(new Set((permissions || []).map((item) => item.page_path).filter(Boolean)));
-  }
-
-  private static async getPagePathsByRoleKey(roleKey: Role) {
-    const { data: role, error: roleError } = await supabaseService
-      .from('app_roles')
-      .select('id')
-      .eq('role_key', roleKey)
-      .eq('is_active', true)
-      .limit(1)
-      .maybeSingle();
-
-    if (roleError || !role?.id) {
-      return [] as string[];
-    }
-
-    return this.getPagePathsByRoleIds([role.id]);
-  }
-
   static async getPermissions() {
-    const { data, error } = await supabaseService
-      .from('app_permissions')
-      .select('*')
-      .order('module_name', { ascending: true })
-      .order('page_name', { ascending: true });
+    return permissionsCatalogCache.getOrSet('all', async () => {
+      const { data, error } = await supabaseService
+        .from('app_permissions')
+        .select('*')
+        .order('module_name', { ascending: true })
+        .order('page_name', { ascending: true });
 
-    if (error) throw error;
-    return data;
+      if (error) throw error;
+      return data || [];
+    });
   }
 
   static async getRoles() {
-    const { data, error } = await supabaseService
-      .from('app_roles')
-      .select('*, app_role_permissions(permission_id, app_permissions(permission_key, page_path, page_name, module_key, module_name))')
-      .eq('is_active', true)
-      .order('is_system', { ascending: false })
-      .order('role_name', { ascending: true });
+    return rolesCatalogCache.getOrSet('all', async () => {
+      const { data, error } = await supabaseService
+        .from('app_roles')
+        .select('*, app_role_permissions(permission_id, app_permissions(permission_key, page_path, page_name, module_key, module_name))')
+        .eq('is_active', true)
+        .order('is_system', { ascending: false })
+        .order('role_name', { ascending: true });
 
-    if (error) throw error;
+      if (error) throw error;
 
-    return (data || []).map((role: any) => ({
-      ...role,
-      page_paths: (role.app_role_permissions || [])
-        .map((rp: any) => rp.app_permissions?.page_path)
-        .filter(Boolean),
-    }));
+      return (data || []).map((role: any) => ({
+        ...role,
+        page_paths: (role.app_role_permissions || [])
+          .map((rp: any) => rp.app_permissions?.page_path)
+          .filter(Boolean),
+      }));
+    });
   }
 
   static async createRole(payload: { role_name: string; role_key?: string; description?: string }) {
@@ -98,6 +72,7 @@ export class RolesService {
       .single();
 
     if (error) throw error;
+    invalidateCatalogCache();
     return data;
   }
 
@@ -113,18 +88,12 @@ export class RolesService {
     if (!role) throw new Error('Không tìm thấy quyền');
     if (!role.is_active) return { id: roleId, deleted: true };
 
-    const { error: userRoleDeleteError } = await supabaseService
-      .from('app_user_roles')
-      .delete()
-      .eq('role_id', roleId);
+    const [{ error: userRoleDeleteError }, { error: rolePermissionDeleteError }] = await Promise.all([
+      supabaseService.from('app_user_roles').delete().eq('role_id', roleId),
+      supabaseService.from('app_role_permissions').delete().eq('role_id', roleId),
+    ]);
 
     if (userRoleDeleteError) throw userRoleDeleteError;
-
-    const { error: rolePermissionDeleteError } = await supabaseService
-      .from('app_role_permissions')
-      .delete()
-      .eq('role_id', roleId);
-
     if (rolePermissionDeleteError) throw rolePermissionDeleteError;
 
     const { error: deactivateError } = await supabaseService
@@ -136,11 +105,11 @@ export class RolesService {
 
     invalidateRolePermissionCache();
     invalidateAuthUserCache();
+    invalidateCatalogCache();
     return { id: roleId, role_name: role.role_name, deleted: true };
   }
 
   static async updateRolePermissions(roleId: string, pagePaths: string[]) {
-    // Clear existing role-permission mappings first
     const { error: deleteError } = await supabaseService
       .from('app_role_permissions')
       .delete()
@@ -150,10 +119,10 @@ export class RolesService {
 
     if (!pagePaths.length) {
       invalidateRolePermissionCache();
+      invalidateCatalogCache();
       return { role_id: roleId, page_paths: [] };
     }
 
-    // Find existing permissions by page_path
     const { data: existingPerms, error: existingError } = await supabaseService
       .from('app_permissions')
       .select('id, page_path')
@@ -164,11 +133,9 @@ export class RolesService {
     const existingPathSet = new Set((existingPerms || []).map((p) => p.page_path));
     const missingPaths = pagePaths.filter((p) => !existingPathSet.has(p));
 
-    // Auto-create missing app_permissions rows
     if (missingPaths.length) {
       const newPermissions = missingPaths.map((pagePath) => {
         const permKey = 'page.view.' + pagePath.replace(/^\//g, '').replace(/\//g, '.');
-        // Derive module from path prefix
         const pathSegments = pagePath.split('/').filter(Boolean);
         const segment = pathSegments[0] === 'app' ? pathSegments[1] || 'other' : pathSegments[0] || 'other';
         const moduleMap: Record<string, { key: string; name: string }> = {
@@ -204,6 +171,7 @@ export class RolesService {
     if (insertError) throw insertError;
 
     invalidateRolePermissionCache();
+    invalidateCatalogCache();
     return { role_id: roleId, page_paths: pagePaths };
   }
 
@@ -247,20 +215,7 @@ export class RolesService {
   }
 
   static async getMyPermissions(userId: string, profileRole: Role) {
-    const { data: userRoles, error: userRolesError } = await supabaseService
-      .from('app_user_roles')
-      .select('role_id')
-      .eq('user_id', userId);
-
-    if (userRolesError) throw userRolesError;
-
-    const roleIds = (userRoles || []).map((item) => item.role_id).filter(Boolean);
-
-    // Prefer explicit role assignments; fallback to legacy profile role mapping when absent.
-    const page_paths = roleIds.length
-      ? await this.getPagePathsByRoleIds(roleIds)
-      : await this.getPagePathsByRoleKey(profileRole);
-
+    const page_paths = await getCachedEffectivePagePaths(userId, profileRole);
     return { user_id: userId, page_paths };
   }
 }

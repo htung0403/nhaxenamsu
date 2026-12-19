@@ -1,52 +1,41 @@
 # syntax = docker/dockerfile:1
 
-# Adjust NODE_VERSION as desired
 ARG NODE_VERSION=20.18.0
 FROM node:${NODE_VERSION}-slim AS base
 
-# Install system fonts and tools in base so they persist
+# Install only the system fonts needed by Sharp/librsvg
 RUN apt-get update -qq && \
     apt-get install --no-install-recommends -y fonts-dejavu-core fontconfig && \
     rm -rf /var/lib/apt/lists/*
 
-# Node.js app lives here
 WORKDIR /app
-
-# Set production environment
 ENV NODE_ENV="production"
 
-# Install pnpm
+# Throw-away build stage (keeps pnpm, build tools, src, and devDependencies out of final image)
+FROM base AS build
+
 ARG PNPM_VERSION=10.33.0
 RUN npm install -g pnpm@$PNPM_VERSION
 
-
-# Throw-away build stage to reduce size of final image
-FROM base AS build
-
-# Install packages needed to build node modules
 RUN apt-get update -qq && \
-    apt-get install --no-install-recommends -y build-essential node-gyp pkg-config python-is-python3
+    apt-get install --no-install-recommends -y build-essential node-gyp pkg-config python-is-python3 && \
+    rm -rf /var/lib/apt/lists/*
 
-# Install node modules
-COPY package-lock.json package.json pnpm-lock.yaml ./
+COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile --prod=false
 
-# Copy application code
-COPY . .
+COPY tsconfig.json ./
+COPY src ./src
 
-# Build application
 RUN pnpm run build
-
-# Remove development dependencies
 RUN pnpm prune --prod
 
-
-# Final stage for app image
+# Final lean runtime image for Render Free (faster pull, lower RAM/disk, IPv4-first DNS)
 FROM base
 
-# Copy built application
-COPY --from=build /app /app
+COPY --from=build /app/package.json ./package.json
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
 
-# Start the server by default, this can be overwritten at runtime
 EXPOSE 3000
-CMD [ "pnpm", "run", "start" ]
+CMD [ "node", "--dns-result-order=ipv4first", "dist/app.js" ]

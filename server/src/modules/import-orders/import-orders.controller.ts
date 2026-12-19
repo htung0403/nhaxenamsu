@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { ImportOrderService } from './import-orders.service';
 import type { ImportOrderOperations } from './category-order.service';
 import { successResponse, errorResponse } from '../../utils/response';
+import { invalidateOrderReadCaches } from '../../utils/orderReadCache';
 import { z } from 'zod';
 
 function serviceFor(res: Response): ImportOrderOperations {
@@ -77,6 +78,7 @@ export class ImportOrderController {
     try {
       const validated = importOrderSchema.parse(req.body);
       const data = await serviceFor(res).create(validated, req.user!.id);
+      invalidateOrderReadCaches('all');
       return res.status(201).json(successResponse(data, 'Đã tạo đơn nhập hàng'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -87,6 +89,7 @@ export class ImportOrderController {
     try {
       const validated = importOrderSchema.partial().parse(req.body);
       const data = await serviceFor(res).update(req.params.id as string, validated, undefined, req.user ?? undefined);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Đã cập nhật đơn nhập hàng'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -96,6 +99,7 @@ export class ImportOrderController {
   static async delete(req: Request, res: Response) {
     try {
       await serviceFor(res).delete(req.params.id as string);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(null, 'Import order deleted'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -120,6 +124,7 @@ export class ImportOrderController {
         req.user!.id,
         validated.order_category,
       );
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Đã xác nhận đơn hàng'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));

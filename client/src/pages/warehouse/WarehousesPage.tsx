@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useNavigate } from 'react-router-dom';
 import { clsx } from 'clsx';
 import { format } from 'date-fns';
 import {
@@ -9,6 +10,7 @@ import {
   Check,
   CheckCircle,
   Pencil,
+  Printer,
   Store,
   Package,
   User,
@@ -121,6 +123,7 @@ const getOneWeekAgoString = () => {
 };
 
 const WarehousesPage: React.FC<{ direction?: import('../../types').GroceryDirection }> = ({ direction = 'sg_to_duc_trong' }) => {
+  const navigate = useNavigate();
   const { user } = useAuth();
   const today = getTodayString();
   const oneWeekAgo = getOneWeekAgoString();
@@ -535,8 +538,17 @@ const WarehousesPage: React.FC<{ direction?: import('../../types').GroceryDirect
           )}
         </div>
 
-        {/* Mobile filter button */}
+        {/* Actions */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            onClick={() => navigate(`/app/hang-hoa/in-ton-kho?dateFrom=${startDate}&dateTo=${endDate}&direction=${direction}`)}
+            className="flex items-center gap-2 justify-center h-9.5 px-3 shrink-0 border border-primary/20 rounded-xl transition-all bg-primary/10 text-primary hover:bg-primary/20 font-bold text-[13px]"
+            title="In hàng tồn kho"
+          >
+            <Printer size={16} />
+            <span className="hidden md:inline">In tồn kho</span>
+          </button>
+
           <button
             onClick={openFilter}
             className="md:hidden flex items-center justify-center w-9.5 h-9.5 shrink-0 border border-border/80 rounded-xl transition-all bg-muted/20 text-muted-foreground hover:bg-muted"

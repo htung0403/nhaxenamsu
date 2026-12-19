@@ -11,6 +11,13 @@ import type { OrderCategory } from '../types/order-category';
 type Resource = 'import' | 'delivery' | 'export';
 const prefix = '/hang-hoa/';
 
+const DELIVERY_ACCESS_SELECT = [
+  'id, status, total_quantity, order_category',
+  'import_orders(deleted_at, is_return_to_sg, received_by, license_plate, driver_name)',
+  'vegetable_orders(deleted_at, received_by, license_plate, driver_name)',
+  'delivery_vehicles(assigned_quantity, driver_id, vehicle_id, vehicles(license_plate), profiles:profiles!delivery_vehicles_driver_id_fkey(full_name))',
+].join(', ');
+
 export function groceryPermissionPaths(resource: Resource, direction: GroceryDirection, read: boolean, operation = ''): string[] {
   const base = direction === 'duc_trong_to_sg' ? `${prefix}duc-trong-sg/` : prefix;
   if (resource === 'export') return [`${base}xuat-hang`];
@@ -49,14 +56,23 @@ export const requireGroceryAccess = (resource: Resource, category?: OrderCategor
       }
     }
     const requested = parseGroceryDirection(req.query.direction ?? req.body?.direction);
-    const directions: GroceryDirection[] = [];
-    for (const direction of GROCERY_DIRECTIONS) {
-      if (category !== 'vegetable' && await userHasAnyPagePermission(user, groceryPermissionPaths(resource, direction, read, operation))) directions.push(direction);
-    }
     const vegetablePaths = resource === 'import'
       ? [`${prefix}nhap-hang-rau`, ...(read ? [`${prefix}nhap-hang-rau/lich-su`] : [])]
       : resource === 'delivery' ? [`${prefix}giao-hang-rau`, `${prefix}kho-rau`, `${prefix}giao-ket`, `${prefix}quan-ly-ket`, `${prefix}chia-ket`, `${prefix}in-phieu-ket`] : [];
-    const vegetablesAllowed = category !== 'standard' && await userHasAnyPagePermission(user, vegetablePaths);
+
+    // Run direction & vegetable permission checks in parallel
+    const [directionChecks, vegetablesAllowed] = await Promise.all([
+      Promise.all(
+        GROCERY_DIRECTIONS.map(async (direction) =>
+          category !== 'vegetable' && await userHasAnyPagePermission(user, groceryPermissionPaths(resource, direction, read, operation))
+            ? direction
+            : null
+        )
+      ),
+      category !== 'standard' ? userHasAnyPagePermission(user, vegetablePaths) : Promise.resolve(false),
+    ]);
+    const directions = directionChecks.filter((d): d is GroceryDirection => d !== null);
+
     if (requested && !directions.includes(requested)) return res.status(403).json(errorResponse('Bạn chưa có quyền cho chiều hàng này'));
     if (!directions.length && !vegetablesAllowed) return res.status(403).json(errorResponse('Bạn chưa có quyền thao tác'));
     if (requested && req.query.order_category === 'vegetable') throw new Error('Grocery direction is not valid for vegetables');
@@ -91,12 +107,37 @@ export const requireGroceryAccess = (resource: Resource, category?: OrderCategor
       && req.body.source_order_ids.includes(parts[0]);
     const appendReadOnlySourceIds = new Set<string>();
     if (groupedAppend) res.locals.deliveryAppendReadOnlySourceIds = appendReadOnlySourceIds;
+
     let driverScopePromise: ReturnType<typeof fetchDriverScopeForUser> | undefined;
+    const loadedDeliveries = new Map<string, any>();
+
+    // Batch-prefetch delivery_orders in 1 query per 100 unique IDs (eliminates N sequential queries on bulk actions)
+    const preloadDeliveries = async (rawIds: string[]) => {
+      const missing = Array.from(new Set(rawIds)).filter((id) => !loadedDeliveries.has(id));
+      if (missing.length <= 1) return;
+      for (let i = 0; i < missing.length; i += 100) {
+        const chunk = missing.slice(i, i + 100);
+        const query = supabaseService.from('delivery_orders').select(DELIVERY_ACCESS_SELECT);
+        if (typeof (query as any).in !== 'function') return;
+        const { data, error } = await query.in('id', chunk);
+        if (error) throw error;
+        for (const row of (data || []) as any[]) {
+          if (row?.id) loadedDeliveries.set(row.id, row);
+        }
+      }
+    };
+
     const deliverySource = async (id: string, allowFullyAssigned = false) => {
-      const { data, error } = await supabaseService.from('delivery_orders')
-        .select('*, import_orders(*), vegetable_orders(*), delivery_vehicles(*, vehicles(license_plate))')
-        .eq('id', z.string().uuid().parse(id)).single();
-      if (error || !data) throw new Error('Delivery order not found');
+      const validId = z.string().uuid().parse(id);
+      let data = loadedDeliveries.get(validId);
+      if (!data) {
+        const resQuery = await supabaseService.from('delivery_orders')
+          .select(DELIVERY_ACCESS_SELECT)
+          .eq('id', validId).single();
+        if (resQuery.error || !resQuery.data) throw new Error('Delivery order not found');
+        data = resQuery.data;
+        loadedDeliveries.set(validId, data);
+      }
       const relation = category === 'vegetable' ? data.vegetable_orders : category === 'standard' ? data.import_orders : data.import_orders || data.vegetable_orders;
       const source = Array.isArray(relation) ? relation[0] : relation;
       if (goodsScopeIsDriverRole(user.role)) driverScopePromise ??= fetchDriverScopeForUser(user.id);
@@ -107,20 +148,77 @@ export const requireGroceryAccess = (resource: Resource, category?: OrderCategor
       const fullyAssigned = Number.isFinite(totalQuantity) && Number.isFinite(assignedQuantity) && assignedQuantity >= totalQuantity;
       const matchesGoodsScope = deliveryOrderRowMatchesGoodsScope(data, user, driverScope);
       if (!matchesGoodsScope && !(allowFullyAssigned && fullyAssigned)) throw new Error('Order not found');
-      if (!matchesGoodsScope && allowFullyAssigned && fullyAssigned) appendReadOnlySourceIds.add(id);
+      if (!matchesGoodsScope && allowFullyAssigned && fullyAssigned) appendReadOnlySourceIds.add(validId);
       const resolved = { ...source, order_category: data.vegetable_orders ? 'vegetable' : 'standard' };
       assertSource(resolved);
       sourceDirections.add(resolved.order_category === 'vegetable' ? 'vegetable' : groceryDirection(resolved));
       return resolved;
     };
+
+    const loadedExports = new Map<string, any>();
+    const preloadExportsAndDeliveries = async (rawIds: string[]) => {
+      const uniqueIds = Array.from(new Set(rawIds));
+      if (uniqueIds.length <= 1) return;
+      const deliveryIds: string[] = [];
+      for (let i = 0; i < uniqueIds.length; i += 100) {
+        const chunk = uniqueIds.slice(i, i + 100);
+        const query = supabaseService.from('export_orders').select('id, product_id');
+        if (typeof (query as any).in !== 'function') return;
+        const { data, error } = await query.in('id', chunk);
+        if (error) throw error;
+        for (const row of data || []) {
+          if (row?.id) {
+            loadedExports.set(row.id, row);
+            if (row.product_id && z.string().uuid().safeParse(row.product_id).success) {
+              deliveryIds.push(row.product_id);
+            }
+          }
+        }
+      }
+      if (deliveryIds.length > 0) {
+        await preloadDeliveries(deliveryIds);
+      }
+    };
+
     const exportSource = async (id: string) => {
-      const { data, error } = await supabaseService.from('export_orders').select('product_id').eq('id', z.string().uuid().parse(id)).single();
-      if (error || !data) throw new Error('Export order not found');
+      const validId = z.string().uuid().parse(id);
+      let data = loadedExports.get(validId);
+      if (!data) {
+        const resQuery = await supabaseService.from('export_orders').select('id, product_id').eq('id', validId).single();
+        if (resQuery.error || !resQuery.data) throw new Error('Export order not found');
+        data = resQuery.data;
+        loadedExports.set(validId, data);
+      }
       if (!data.product_id && user.role === 'admin' && !requested) return;
       await deliverySource(data.product_id);
     };
 
     const recordId = parts[0] && z.string().uuid().safeParse(parts[0]).success ? parts[0] : undefined;
+
+    // Pre-batch all delivery/export IDs across recordId + body.ids + body.source_order_ids
+    if (!read) {
+      const parsedBodyIds = Array.isArray(req.body?.ids) ? z.array(z.string().uuid()).min(1).parse(req.body.ids) : [];
+      const parsedSourceIds = Array.isArray(req.body?.source_order_ids) ? z.array(z.string().uuid()).parse(req.body.source_order_ids) : [];
+
+      if (resource === 'delivery') {
+        const allDeliveryIds = [
+          ...(recordId ? [recordId] : []),
+          ...parsedBodyIds,
+          ...parsedSourceIds,
+        ];
+        await preloadDeliveries(allDeliveryIds);
+      } else if (resource === 'export') {
+        const allExportIds = [
+          ...(recordId ? [recordId] : []),
+          ...parsedBodyIds,
+        ];
+        await preloadExportsAndDeliveries(allExportIds);
+        if (parsedSourceIds.length > 0) await preloadDeliveries(parsedSourceIds);
+      } else if (parsedSourceIds.length > 0) {
+        await preloadDeliveries(parsedSourceIds);
+      }
+    }
+
     if (recordId) {
       if (resource === 'import') {
         const existing = await importSource(recordId);

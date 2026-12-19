@@ -14,6 +14,7 @@ export function useVehicles(enabled = true) {
     queryKey: vehicleKeys.list(),
     queryFn: () => vehiclesApi.getAll(),
     enabled,
+    staleTime: 5 * 60_000,
   });
 }
 

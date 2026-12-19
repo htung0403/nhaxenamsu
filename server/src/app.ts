@@ -4,8 +4,14 @@ import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import rateLimit from 'express-rate-limit';
+import sharp from 'sharp';
 import { env } from './config/env';
 import { errorHandler } from './middlewares/errorHandler';
+import { deliveryJsonCompression } from './middlewares/deliveryJsonCompression';
+
+// Protect Render Free (512 MB RAM, 0.1 vCPU) from libvips native memory cache & thread contention
+sharp.cache(false);
+sharp.concurrency(1);
 
 // Import Routes
 import authRoutes from './modules/auth/auth.routes';
@@ -64,6 +70,8 @@ const limiter = rateLimit({
   message: 'Too many requests from this IP, please try again after 15 minutes',
 });
 app.use('/api', limiter);
+// Global fast gzip compression for all JSON GET responses >= 1 KB
+app.use('/api', deliveryJsonCompression);
 
 // 4. Public API Routes (no auth)
 app.use('/api/public/delivery', publicDeliveryRoutes);

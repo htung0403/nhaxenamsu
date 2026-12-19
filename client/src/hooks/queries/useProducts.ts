@@ -30,6 +30,7 @@ export const useProducts = (enabled = true, scope: ProductListScope = 'all') => 
       return (response.data || []) as Product[];
     },
     enabled,
+    staleTime: 5 * 60_000,
   });
 
   const data = useMemo(() => {

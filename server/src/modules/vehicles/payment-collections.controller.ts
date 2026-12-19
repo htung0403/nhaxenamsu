@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { PaymentCollectionsService } from './payment-collections.service';
 import { successResponse, errorResponse } from '../../utils/response';
+import { invalidateOrderReadCaches } from '../../utils/orderReadCache';
 import { z } from 'zod';
 
 const createSchema = z.object({
@@ -78,6 +79,7 @@ export class PaymentCollectionsController {
     try {
       const validated = createSchema.parse(req.body) as any;
       const data = await PaymentCollectionsService.createPaymentCollection(validated, req.user!.id);
+      invalidateOrderReadCaches('all');
       return res.status(201).json(successResponse(data, 'Đã tạo phiếu thu'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -88,6 +90,7 @@ export class PaymentCollectionsController {
     try {
       const validated = updateSchema.parse(req.body);
       const data = await PaymentCollectionsService.updatePaymentCollection(req.params.id as string, validated, req.user!);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Đã cập nhật phiếu thu'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -98,6 +101,7 @@ export class PaymentCollectionsController {
     try {
       const validated = submitSchema.parse(req.body) as any;
       const data = await PaymentCollectionsService.submitPaymentCollection(req.params.id as string, validated, req.user!);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Đã nộp tiền thành công'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -108,6 +112,7 @@ export class PaymentCollectionsController {
     try {
       const validated = selfConfirmSchema.parse(req.body);
       const data = await PaymentCollectionsService.selfConfirmPaymentCollection(req.params.id as string, validated.reason, req.user!.id);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Tự xác nhận thành công'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -118,6 +123,7 @@ export class PaymentCollectionsController {
     try {
       const validated = confirmSchema.parse(req.body) as any;
       const data = await PaymentCollectionsService.confirmPaymentCollection(req.params.id as string, validated, req.user!.id);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Đã xác nhận nhận tiền'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));
@@ -127,6 +133,7 @@ export class PaymentCollectionsController {
   static async revert(req: Request, res: Response) {
     try {
       const data = await PaymentCollectionsService.revertToDraft(req.params.id as string, req.user!.id);
+      invalidateOrderReadCaches('all');
       return res.status(200).json(successResponse(data, 'Đã hủy nộp'));
     } catch (err: any) {
       return res.status(400).json(errorResponse(err.message));

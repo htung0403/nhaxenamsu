@@ -12,8 +12,8 @@ export function useMyDriverAssignments(enabled = true) {
     queryKey: driverDeliveryKeys.mine(),
     queryFn: driverDeliveriesApi.getMyAssignments,
     enabled,
-    staleTime: 30_000,
-    refetchInterval: 60_000,
+    staleTime: 60_000,
+    refetchInterval: 120_000,
     refetchIntervalInBackground: false,
   });
 }

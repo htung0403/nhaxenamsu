@@ -1,5 +1,15 @@
 /.git
 /node_modules
+/dist
+/tmp
+/docs
+/__tests__
+/database
+/scripts
+/credentials
 .dockerignore
 .env
+.env.*
 Dockerfile
+package-lock.json
+*.md

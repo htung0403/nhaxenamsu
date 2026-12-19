@@ -103,6 +103,7 @@ const LEGACY_ALLOWED_PATHS_BY_ROLE: Record<string, string[]> = {
     '/app/hang-hoa/xuat-hang',
     '/app/hang-hoa/giao-hang',
     '/app/hang-hoa/kho',
+    '/app/hang-hoa/in-ton-kho',
     '/app/hanh-chinh-nhan-su',
     '/app/hanh-chinh-nhan-su/nghi-phep',
     '/app/hanh-chinh-nhan-su/cham-cong',

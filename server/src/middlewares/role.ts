@@ -2,6 +2,8 @@ import { Request, Response, NextFunction } from 'express';
 import { Role } from '../types';
 import { errorResponse } from '../utils/response';
 import { supabaseService } from '../config/supabase';
+import { pgQuery, withPgFallback } from '../config/db';
+import { BoundedTtlCache } from '../utils/memoryCache';
 import { PAGE_POLICIES, PermissionPolicyName } from '../config/permission-policies';
 
 const normalizePagePath = (rawPath?: string): string => {
@@ -35,9 +37,34 @@ const expandPagePathCandidates = (pagePath: string): string[] => {
   return Array.from(candidates);
 };
 
+interface CachedPermissionPaths {
+  rawPaths: string[];
+  expandedPaths: Set<string>;
+}
+
+const buildCachedPaths = (rawList: string[]): CachedPermissionPaths => {
+  const uniqueRaw = Array.from(new Set(rawList.filter(Boolean)));
+  const expandedPaths = new Set<string>();
+  for (const raw of uniqueRaw) {
+    const normalized = normalizePagePath(raw);
+    if (normalized) {
+      for (const candidate of expandPagePathCandidates(normalized)) {
+        expandedPaths.add(candidate);
+      }
+    }
+  }
+  return { rawPaths: uniqueRaw, expandedPaths };
+};
+
 const PERMISSION_CACHE_TTL = 5 * 60 * 1000;
-const userPagePathsCache = new Map<string, { paths: Set<string>; timestamp: number }>();
-const roleKeyPagePathsCache = new Map<Role, { paths: Set<string>; timestamp: number }>();
+const userPagePathsCache = new BoundedTtlCache<CachedPermissionPaths>({
+  maxEntries: 500,
+  defaultTtlMs: PERMISSION_CACHE_TTL,
+});
+const roleKeyPagePathsCache = new BoundedTtlCache<CachedPermissionPaths>({
+  maxEntries: 100,
+  defaultTtlMs: PERMISSION_CACHE_TTL,
+});
 
 export const invalidateRolePermissionCache = (userId?: string) => {
   if (userId) {
@@ -48,95 +75,114 @@ export const invalidateRolePermissionCache = (userId?: string) => {
   }
 };
 
-const getCachedUserPagePaths = async (userId: string): Promise<Set<string>> => {
-  const now = Date.now();
-  const cached = userPagePathsCache.get(userId);
-  if (cached && now - cached.timestamp < PERMISSION_CACHE_TTL) {
-    return cached.paths;
-  }
+const fetchUserPermissionPaths = async (userId: string): Promise<CachedPermissionPaths> =>
+  withPgFallback(
+    async () => {
+      const { rows } = await pgQuery<{ page_path: string }>(
+        `SELECT DISTINCT ap.page_path
+         FROM public.app_user_roles aur
+         INNER JOIN public.app_role_permissions arp ON arp.role_id = aur.role_id
+         INNER JOIN public.app_permissions ap ON ap.id = arp.permission_id
+         WHERE aur.user_id = $1 AND ap.is_active = true`,
+        [userId]
+      );
+      return buildCachedPaths(rows.map((r) => r.page_path));
+    },
+    async () => {
+      const { data: userRoles, error: userRolesError } = await supabaseService
+        .from('app_user_roles')
+        .select('role_id')
+        .eq('user_id', userId);
 
-  const { data: userRoles, error: userRolesError } = await supabaseService
-    .from('app_user_roles')
-    .select('role_id')
-    .eq('user_id', userId);
+      if (userRolesError) return buildCachedPaths([]);
 
-  if (userRolesError) return new Set();
+      const roleIds = (userRoles || []).map((item) => item.role_id).filter(Boolean);
+      if (!roleIds.length) return buildCachedPaths([]);
 
-  const roleIds = (userRoles || []).map((item) => item.role_id).filter(Boolean);
-  if (!roleIds.length) {
-    const empty = new Set<string>();
-    userPagePathsCache.set(userId, { paths: empty, timestamp: now });
-    return empty;
-  }
+      const { data: rolePermissions, error: rolePermissionsError } = await supabaseService
+        .from('app_role_permissions')
+        .select('app_permissions!inner(page_path, is_active)')
+        .in('role_id', roleIds)
+        .eq('app_permissions.is_active', true);
 
-  const { data: rolePermissions, error: rolePermissionsError } = await supabaseService
-    .from('app_role_permissions')
-    .select('app_permissions!inner(page_path)')
-    .in('role_id', roleIds);
+      if (rolePermissionsError) return buildCachedPaths([]);
 
-  if (rolePermissionsError) return new Set();
-
-  const paths = new Set<string>();
-  for (const row of rolePermissions || []) {
-    const perm = Array.isArray((row as any).app_permissions)
-      ? (row as any).app_permissions[0]
-      : (row as any).app_permissions;
-    const normalized = normalizePagePath(perm?.page_path);
-    if (normalized) {
-      for (const candidate of expandPagePathCandidates(normalized)) {
-        paths.add(candidate);
+      const rawList: string[] = [];
+      for (const row of rolePermissions || []) {
+        const perm = Array.isArray((row as any).app_permissions)
+          ? (row as any).app_permissions[0]
+          : (row as any).app_permissions;
+        if (perm?.page_path) rawList.push(perm.page_path);
       }
-    }
-  }
+      return buildCachedPaths(rawList);
+    },
+    'role.getUserPagePaths'
+  );
 
-  userPagePathsCache.set(userId, { paths, timestamp: now });
-  return paths;
-};
+const fetchRoleKeyPermissionPaths = async (roleKey: Role): Promise<CachedPermissionPaths> =>
+  withPgFallback(
+    async () => {
+      const { rows } = await pgQuery<{ page_path: string }>(
+        `SELECT DISTINCT ap.page_path
+         FROM public.app_roles ar
+         INNER JOIN public.app_role_permissions arp ON arp.role_id = ar.id
+         INNER JOIN public.app_permissions ap ON ap.id = arp.permission_id
+         WHERE ar.role_key = $1 AND ar.is_active = true AND ap.is_active = true`,
+        [roleKey]
+      );
+      return buildCachedPaths(rows.map((r) => r.page_path));
+    },
+    async () => {
+      const { data: role, error: roleError } = await supabaseService
+        .from('app_roles')
+        .select('id')
+        .eq('role_key', roleKey)
+        .eq('is_active', true)
+        .limit(1)
+        .maybeSingle();
 
-const getCachedRoleKeyPagePaths = async (roleKey: Role): Promise<Set<string>> => {
-  const now = Date.now();
-  const cached = roleKeyPagePathsCache.get(roleKey);
-  if (cached && now - cached.timestamp < PERMISSION_CACHE_TTL) {
-    return cached.paths;
-  }
+      if (roleError || !role?.id) return buildCachedPaths([]);
 
-  const { data: role, error: roleError } = await supabaseService
-    .from('app_roles')
-    .select('id')
-    .eq('role_key', roleKey)
-    .eq('is_active', true)
-    .limit(1)
-    .maybeSingle();
+      const { data: rolePermissions, error: rolePermissionsError } = await supabaseService
+        .from('app_role_permissions')
+        .select('app_permissions!inner(page_path, is_active)')
+        .eq('role_id', role.id)
+        .eq('app_permissions.is_active', true);
 
-  if (roleError) return new Set();
-  if (!role?.id) {
-    const empty = new Set<string>();
-    roleKeyPagePathsCache.set(roleKey, { paths: empty, timestamp: now });
-    return empty;
-  }
+      if (rolePermissionsError) return buildCachedPaths([]);
 
-  const { data: rolePermissions, error: rolePermissionsError } = await supabaseService
-    .from('app_role_permissions')
-    .select('app_permissions!inner(page_path)')
-    .eq('role_id', role.id);
-
-  if (rolePermissionsError) return new Set();
-
-  const paths = new Set<string>();
-  for (const row of rolePermissions || []) {
-    const perm = Array.isArray((row as any).app_permissions)
-      ? (row as any).app_permissions[0]
-      : (row as any).app_permissions;
-    const normalized = normalizePagePath(perm?.page_path);
-    if (normalized) {
-      for (const candidate of expandPagePathCandidates(normalized)) {
-        paths.add(candidate);
+      const rawList: string[] = [];
+      for (const row of rolePermissions || []) {
+        const perm = Array.isArray((row as any).app_permissions)
+          ? (row as any).app_permissions[0]
+          : (row as any).app_permissions;
+        if (perm?.page_path) rawList.push(perm.page_path);
       }
-    }
-  }
+      return buildCachedPaths(rawList);
+    },
+    'role.getRoleKeyPagePaths'
+  );
 
-  roleKeyPagePathsCache.set(roleKey, { paths, timestamp: now });
-  return paths;
+const getCachedUserEntry = (userId: string) =>
+  userPagePathsCache.getOrSet(userId, () => fetchUserPermissionPaths(userId));
+
+const getCachedRoleKeyEntry = (roleKey: Role) =>
+  roleKeyPagePathsCache.getOrSet(roleKey, () => fetchRoleKeyPermissionPaths(roleKey));
+
+const getCachedUserPagePaths = async (userId: string): Promise<Set<string>> =>
+  (await getCachedUserEntry(userId)).expandedPaths;
+
+const getCachedRoleKeyPagePaths = async (roleKey: Role): Promise<Set<string>> =>
+  (await getCachedRoleKeyEntry(roleKey)).expandedPaths;
+
+/** Shared cached page paths lookup for RolesService.getMyPermissions (avoids 3-4 duplicate DB round-trips per page load). */
+export const getCachedEffectivePagePaths = async (userId: string, profileRole: Role): Promise<string[]> => {
+  const assigned = await getCachedUserEntry(userId);
+  if (assigned.rawPaths.length > 0) {
+    return assigned.rawPaths;
+  }
+  const byRoleKey = await getCachedRoleKeyEntry(profileRole);
+  return byRoleKey.rawPaths;
 };
 
 const hasPagePermission = async (userId: string, pagePath: string): Promise<boolean> => {
