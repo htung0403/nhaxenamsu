@@ -1,11 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { Navigate, useParams } from 'react-router-dom';
-import { 
-  FileText, 
-  Package, 
-  Calendar, 
-  User, 
+import {
+  FileText,
+  Package,
+  Calendar,
+  User,
   Hash,
   Truck,
   Building2,
@@ -140,7 +140,7 @@ const SummaryPublicPage: React.FC = () => {
         {/* Info Card */}
         <section style={styles.card}>
           <div style={styles.infoGrid}>
-            <InfoRow label={type === 'supplier' ? 'Vựa' : 'Đối tượng'} value={targetName} icon={<User size={16} />} highlight />
+            <InfoRow label={type === 'supplier' ? 'Vựa' : 'Khách hàng'} value={targetName} icon={<User size={16} />} highlight />
             <InfoRow label="Ngày tổng kết" value={data.date} icon={<Calendar size={16} />} />
             {type === 'grocery' && data.undeliveredQuantity ? (
               <InfoRow label="Số kiện chưa giao" value={formatNumber(data.undeliveredQuantity)} icon={<Package size={16} />} isError />
@@ -216,7 +216,7 @@ const SummaryPublicPage: React.FC = () => {
         {type === 'grocery' && data.undeliveredQuantity && data.undeliveredQuantity > 0 && (
           <div style={styles.alertCard}>
             <p style={styles.alertText}>
-              <b>Thông báo:</b> Hiện còn <b>{data.undeliveredQuantity} kiện</b> chưa kịp giao trong hôm nay. 
+              <b>Thông báo:</b> Hiện còn <b>{data.undeliveredQuantity} kiện</b> chưa kịp giao trong hôm nay.
               Chúng tôi sẽ ưu tiên giao vào sáng sớm mai. Mong quý khách thông cảm!
             </p>
           </div>
@@ -239,8 +239,8 @@ const InfoRow: React.FC<{ label: string; value: string; icon?: React.ReactNode; 
       {icon && <span style={{ color: '#94a3b8', display: 'flex' }}>{icon}</span>}
       <span style={styles.infoLabel}>{label}</span>
     </div>
-    <span style={{ 
-      ...styles.infoValue, 
+    <span style={{
+      ...styles.infoValue,
       ...(highlight ? styles.infoValueHighlight : {}),
       ...(isError ? { color: '#ef4444' } : {})
     }}>{value}</span>
