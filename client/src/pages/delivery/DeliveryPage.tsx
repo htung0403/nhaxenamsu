@@ -30,6 +30,7 @@ import { matchesSearch } from '../../lib/str-utils';
 import { getDeliveryAnchorDateString } from '../../lib/deliveryDayAnchor';
 import { isOldOrderForAgeRule, getEffectiveDeliveryStatus as getPageDeliveryStatus } from '../../lib/deliveryAgeRule';
 import { groupDeliveryVehicleAllocations } from '../../lib/deliveryVehicleAllocations';
+import { sortDeliveryVehicles } from '../../lib/deliveryVehicleColumns';
 import {
   createDeliveryGroupSourceIdsMap,
   getDeliveryViewGroupKey,
@@ -441,37 +442,7 @@ const DeliveryPage: React.FC<{ direction?: import('../../types').GroceryDirectio
       filtered = eligibleVehicles.filter(v => myVehicleIdSet.has(v.id));
     }
 
-    const VEHICLE_PLATE_TO_SLOT: Record<string, string> = {
-      '06850': '1',
-      '07744': '2',
-      '09705': '3',
-      '03889': '4',
-      '08713': '5',
-      '12918': '6',
-      '10680': '7',
-      '23763': '8',
-      'ba1234': 'ba',
-    };
-
-    const getVehicleSlotIndex = (licensePlate: string): number => {
-      const normalized = (licensePlate || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-
-      for (const [key, slot] of Object.entries(VEHICLE_PLATE_TO_SLOT)) {
-        if (normalized.endsWith(key) || normalized.includes(key)) {
-          return parseInt(slot) || (slot === 'ba' ? 9 : 99);
-        }
-      }
-
-      if (normalized.includes('ba')) return 9;
-      return 99;
-    };
-
-    return [...filtered].sort((a, b) => {
-      const indexA = getVehicleSlotIndex(a.license_plate || '');
-      const indexB = getVehicleSlotIndex(b.license_plate || '');
-      if (indexA !== indexB) return indexA - indexB;
-      return (a.license_plate || '').localeCompare(b.license_plate || '', 'vi');
-    });
+    return sortDeliveryVehicles(filtered);
   }, [eligibleVehicles, statusFilter, isDriverOrLoader, myVehicleIdSet]);
 
   const [searchQuery, setSearchQuery] = useState('');

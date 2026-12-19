@@ -58,30 +58,30 @@ export const getPgPool = (): Pool | null => {
   return pool;
 };
 
-const isPoolOrConnectionError = (err: any): boolean => {
-  const code = String(err?.code || '');
-  const msg = String(err?.message || '').toLowerCase();
-  return (
-    code === 'ENETUNREACH' ||
-    code === 'ECONNREFUSED' ||
-    code === 'ECONNRESET' ||
-    code === 'ETIMEDOUT' ||
-    code === 'EHOSTUNREACH' ||
-    code === 'ENOTFOUND' ||
-    code === 'EPIPE' ||
-    code.startsWith('08') || // Postgres connection exception class
-    code.startsWith('28') || // Invalid authorization / password
-    code.startsWith('53') || // Too many connections / insufficient resources
-    code.startsWith('57') || // Operator intervention / crash shutdown
-    code === 'XX000' || // Supavisor tenant / circuit breaker / pooler errors
-    msg.includes('timeout') ||
-    msg.includes('connection terminated') ||
-    msg.includes('connect') ||
+  const isPoolOrConnectionError = (err: any): boolean => {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '').toLowerCase();
+    return (
+      code === 'ENETUNREACH' ||
+      code === 'ECONNREFUSED' ||
+      code === 'ECONNRESET' ||
+      code === 'ETIMEDOUT' ||
+      code === 'EHOSTUNREACH' ||
+      code === 'ENOTFOUND' ||
+      code === 'EPIPE' ||
+      code.startsWith('08') || // Postgres connection exception class
+      code.startsWith('28') || // Invalid authorization / password
+      code.startsWith('53') || // Too many connections / insufficient resources
+      code.startsWith('57') || // Operator intervention / crash shutdown
+      code === 'XX000' || // Supavisor tenant / circuit breaker / pooler errors
+      msg.includes('timeout') ||
+      msg.includes('connection terminated') ||
+      msg.includes('connect') ||
     msg.includes('password authentication failed') ||
-    msg.includes('tenant or user not found') ||
-    msg.includes('circuit breaker') ||
-    msg.includes('maxclients') ||
-    msg.includes('certificate')
+      msg.includes('tenant or user not found') ||
+      msg.includes('circuit breaker') ||
+      msg.includes('maxclients') ||
+      msg.includes('certificate')
   );
 };
 
@@ -119,28 +119,28 @@ export async function withPgFallback<T>(
   try {
     return await pgFn();
   } catch (err: any) {
-    if (isIntegrityConstraintError(err)) {
-      throw err;
-    }
-
-    if (err?.message === 'PG_POOL_UNAVAILABLE' || isPoolOrConnectionError(err)) {
-      if (Date.now() >= disabledUntil) {
-        console.warn(`[pg.Pool] ${label} connection/pooler error (${err?.code || err?.message}); backing off ${POOL_BACKOFF_MS / 1000}s and falling back to Supabase REST`);
+      if (isIntegrityConstraintError(err)) {
+        throw err;
       }
-      disabledUntil = Date.now() + POOL_BACKOFF_MS;
+
+      if (err?.message === 'PG_POOL_UNAVAILABLE' || isPoolOrConnectionError(err)) {
+        if (Date.now() >= disabledUntil) {
+          console.warn(`[pg.Pool] ${label} connection/pooler error (${err?.code || err?.message}); backing off ${POOL_BACKOFF_MS / 1000}s and falling back to Supabase REST`);
+        }
+        disabledUntil = Date.now() + POOL_BACKOFF_MS;
+        return fallbackFn();
+      }
+
+      // Query-level SQL error (e.g. schema/column mismatch): fall back gracefully without disabling the whole pool
+      console.error(`[pg.Pool] ${label} SQL error (${err?.code || 'UNKNOWN'}: ${err?.message}); falling back to Supabase REST`);
       return fallbackFn();
     }
-
-    // Query-level SQL error (e.g. schema/column mismatch): fall back gracefully without disabling the whole pool
-    console.error(`[pg.Pool] ${label} SQL error (${err?.code || 'UNKNOWN'}: ${err?.message}); falling back to Supabase REST`);
-    return fallbackFn();
   }
-}
 
-export async function closePgPool(): Promise<void> {
-  if (pool) {
-    const current = pool;
-    pool = null;
-    await current.end().catch(() => {});
+  export async function closePgPool(): Promise<void> {
+    if (pool) {
+      const current = pool;
+      pool = null;
+      await current.end().catch(() => { });
+    }
   }
-}

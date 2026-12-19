@@ -44,6 +44,7 @@ import { isSoftDeletedSourceOrder } from '../../utils/softDeletedOrder';
 import { deliveryOrderVisibleToUser, hasFullGoodsModuleAccess } from '../../utils/goodsModuleScope';
 import { VehicleCellTooltip } from '../delivery/components/VehicleCellTooltip';
 import { isDeliveryVehiclePaymentPaid } from '../../lib/deliveryPaymentStatus';
+import { sortDeliveryVehicles } from '../../lib/deliveryVehicleColumns';
 
 // ---------------------------------------------------------------------------
 // Helpers (copied from DeliveryPage)
@@ -174,6 +175,11 @@ const WarehousesPage: React.FC<{ direction?: import('../../types').GroceryDirect
   const eligibleVehicles = React.useMemo(
     () => (vehicles || []).filter((v) => vehicleSupportsGoodsCategory(v, 'grocery')),
     [vehicles]
+  );
+
+  const displayedVehicles = React.useMemo(
+    () => sortDeliveryVehicles(eligibleVehicles),
+    [eligibleVehicles]
   );
 
   const myVehicleIds = React.useMemo(
@@ -442,7 +448,7 @@ const WarehousesPage: React.FC<{ direction?: import('../../types').GroceryDirect
   // ---------------------------------------------------------------------------
 
   const baseColCount = (isAdmin ? 1 : 0) + 7; // checkbox? + action + type + receiver + staff + product + total + remaining
-  const totalColCount = baseColCount + eligibleVehicles.length;
+  const totalColCount = baseColCount + displayedVehicles.length;
 
   // ---------------------------------------------------------------------------
   // Render
@@ -614,7 +620,7 @@ const WarehousesPage: React.FC<{ direction?: import('../../types').GroceryDirect
                     <th className="px-2 py-3 text-[11px] font-bold uppercase tracking-tight text-center w-20 border-r border-border">
                       Còn lại
                     </th>
-                    {eligibleVehicles.map((v) => (
+                    {displayedVehicles.map((v) => (
                       <th
                         key={v.id}
                         className={clsx(
@@ -779,7 +785,7 @@ const WarehousesPage: React.FC<{ direction?: import('../../types').GroceryDirect
                             </td>
 
                             {/* Vehicle columns */}
-                            {eligibleVehicles.map((v) => {
+                            {displayedVehicles.map((v) => {
                               const dvs = (o.delivery_vehicles || []).filter(
                                 (deliveryVehicle) => deliveryVehicle.vehicle_id === v.id && (deliveryVehicle.assigned_quantity || 0) > 0
                               );
