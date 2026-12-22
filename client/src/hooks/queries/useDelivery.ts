@@ -91,7 +91,10 @@ export function useConfirmWarehouse() {
       queryClient.invalidateQueries({ queryKey: deliveryKeys.all });
       toast.success('Đã xác nhận giao hàng tồn kho');
     },
-    onError: () => toast.error('Lỗi khi xác nhận tồn kho'),
+    onError: (err: any) => {
+      const msg = err?.response?.data?.error || err?.response?.data?.message;
+      toast.error(msg ? `Lỗi khi xác nhận tồn kho: ${msg}` : 'Lỗi khi xác nhận tồn kho');
+    },
   });
 }
 

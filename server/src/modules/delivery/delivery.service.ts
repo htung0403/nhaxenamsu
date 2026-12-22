@@ -1,4 +1,5 @@
 import { supabaseService } from '../../config/supabase';
+import { pgQuery, withPgFallback } from '../../config/db';
 import type { GroceryDirection } from '../../utils/groceryDirection';
 import { listDeliveryOrders, listDeliveryInventory } from './delivery-queries';
 const format = (date: Date, pattern: string): string => {
@@ -18,6 +19,16 @@ import { normalizePhoneForAuth } from '../../utils/phoneAuth';
 import { logger } from '../../utils/logger';
 
 let publicShopNameCache: { value: string; expiresAt: number } | null = null;
+
+const SUPABASE_IN_CHUNK_SIZE = 100;
+
+const chunkIds = <T,>(items: T[], size = SUPABASE_IN_CHUNK_SIZE): T[][] => {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+};
 
 export class DeliveryService {
   /** TIME / chuỗi từ DB → "HH:mm" cho phiếu xuất */
@@ -634,37 +645,87 @@ export class DeliveryService {
   }
 
   static async confirmOrders(ids: string[]) {
-    const { data: sourceOrders, error: sourceError } = await supabaseService
-      .from('delivery_orders')
-      .select('id, import_order_id, vegetable_order_id')
-      .in('id', ids)
-      .eq('status', 'hang_o_sg');
+    const uniqueIds = Array.from(new Set((ids || []).filter(Boolean)));
+    if (uniqueIds.length === 0) return { success: true, updated: 0 };
 
-    if (sourceError) throw sourceError;
-    if (!sourceOrders || sourceOrders.length === 0) return { success: true, updated: 0 };
-
-    const allImportIds = sourceOrders.map((o: any) => o.import_order_id).filter(Boolean);
-    const allVegIds = sourceOrders.map((o: any) => o.vegetable_order_id).filter(Boolean);
-
-    const targetIds = sourceOrders.map((o: any) => o.id);
     const confirmedAtIso = new Date().toISOString();
-    const confirmTasks: PromiseLike<any>[] = [
-      supabaseService
-        .from('delivery_orders')
-        .update({ status: 'can_giao', confirmed_at: confirmedAtIso })
-        .in('id', targetIds),
-    ];
-    if (allImportIds.length > 0) {
-      confirmTasks.push(supabaseService.from('import_orders').update({ selected_alias: null }).in('id', allImportIds));
-    }
-    if (allVegIds.length > 0) {
-      confirmTasks.push(supabaseService.from('vegetable_orders').update({ selected_alias: null }).in('id', allVegIds));
-    }
-    const [{ error: updateError }] = await Promise.all(confirmTasks);
 
-    if (updateError) throw updateError;
+    return withPgFallback(
+      async () => {
+        const { rows: sourceOrders } = await pgQuery<{
+          id: string;
+          import_order_id: string | null;
+          vegetable_order_id: string | null;
+        }>(
+          `SELECT id, import_order_id, vegetable_order_id
+           FROM public.delivery_orders
+           WHERE id = ANY($1::uuid[]) AND status = 'hang_o_sg'`,
+          [uniqueIds]
+        );
 
-    return { success: true, updated: targetIds.length };
+        if (!sourceOrders.length) return { success: true, updated: 0 };
+
+        const targetIds = sourceOrders.map((o) => o.id);
+        const allImportIds = Array.from(new Set(sourceOrders.map((o) => o.import_order_id).filter(Boolean))) as string[];
+        const allVegIds = Array.from(new Set(sourceOrders.map((o) => o.vegetable_order_id).filter(Boolean))) as string[];
+
+        const tasks: Promise<unknown>[] = [
+          pgQuery(
+            `UPDATE public.delivery_orders
+             SET status = 'can_giao', confirmed_at = $1::timestamptz
+             WHERE id = ANY($2::uuid[])`,
+            [confirmedAtIso, targetIds]
+          ),
+        ];
+        if (allImportIds.length > 0) {
+          tasks.push(pgQuery(`UPDATE public.import_orders SET selected_alias = NULL WHERE id = ANY($1::uuid[])`, [allImportIds]));
+        }
+        if (allVegIds.length > 0) {
+          tasks.push(pgQuery(`UPDATE public.vegetable_orders SET selected_alias = NULL WHERE id = ANY($1::uuid[])`, [allVegIds]));
+        }
+        await Promise.all(tasks);
+
+        return { success: true, updated: targetIds.length };
+      },
+      async () => {
+        const sourceOrders: any[] = [];
+        for (const chunk of chunkIds(uniqueIds)) {
+          const { data, error: sourceError } = await supabaseService
+            .from('delivery_orders')
+            .select('id, import_order_id, vegetable_order_id')
+            .in('id', chunk)
+            .eq('status', 'hang_o_sg');
+
+          if (sourceError) throw sourceError;
+          if (data?.length) sourceOrders.push(...data);
+        }
+
+        if (sourceOrders.length === 0) return { success: true, updated: 0 };
+
+        const allImportIds = Array.from(new Set(sourceOrders.map((o: any) => o.import_order_id).filter(Boolean))) as string[];
+        const allVegIds = Array.from(new Set(sourceOrders.map((o: any) => o.vegetable_order_id).filter(Boolean))) as string[];
+        const targetIds = sourceOrders.map((o: any) => o.id);
+
+        for (const chunk of chunkIds(targetIds)) {
+          const { error: updateError } = await supabaseService
+            .from('delivery_orders')
+            .update({ status: 'can_giao', confirmed_at: confirmedAtIso })
+            .in('id', chunk);
+          if (updateError) throw updateError;
+        }
+        for (const chunk of chunkIds(allImportIds)) {
+          const { error } = await supabaseService.from('import_orders').update({ selected_alias: null }).in('id', chunk);
+          if (error) throw error;
+        }
+        for (const chunk of chunkIds(allVegIds)) {
+          const { error } = await supabaseService.from('vegetable_orders').update({ selected_alias: null }).in('id', chunk);
+          if (error) throw error;
+        }
+
+        return { success: true, updated: targetIds.length };
+      },
+      'delivery.confirmOrders'
+    );
   }
 
 
@@ -885,14 +946,37 @@ export class DeliveryService {
   }
 
   static async confirmWarehouse(ids: string[]) {
-    const { data, error } = await supabaseService
-      .from('delivery_orders')
-      .update({ warehouse_confirmed_at: new Date().toISOString() })
-      .in('id', ids)
-      .select('id');
+    const uniqueIds = Array.from(new Set((ids || []).filter(Boolean)));
+    if (uniqueIds.length === 0) return { success: true, confirmed: 0 };
 
-    if (error) throw error;
-    return { success: true, confirmed: (data || []).length };
+    const confirmedAtIso = new Date().toISOString();
+
+    return withPgFallback(
+      async () => {
+        const { rowCount } = await pgQuery(
+          `UPDATE public.delivery_orders
+           SET warehouse_confirmed_at = $1::timestamptz
+           WHERE id = ANY($2::uuid[])`,
+          [confirmedAtIso, uniqueIds]
+        );
+        return { success: true, confirmed: rowCount || 0 };
+      },
+      async () => {
+        let confirmed = 0;
+        for (const chunk of chunkIds(uniqueIds)) {
+          const { data, error } = await supabaseService
+            .from('delivery_orders')
+            .update({ warehouse_confirmed_at: confirmedAtIso })
+            .in('id', chunk)
+            .select('id');
+
+          if (error) throw error;
+          confirmed += (data || []).length;
+        }
+        return { success: true, confirmed };
+      },
+      'delivery.confirmWarehouse'
+    );
   }
 
   /**

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
+import toast from 'react-hot-toast';
 import { clsx } from 'clsx';
 import { format } from 'date-fns';
 import {
@@ -422,25 +423,45 @@ const WarehousesPage: React.FC<{ direction?: import('../../types').GroceryDirect
     }, 350);
   };
 
-  const handleConfirmWarehouse = async (orderIds: string[]) => {
-    try {
-      await confirmWarehouseMutation.mutateAsync(expandGroupedIds(orderIds));
-    } catch {
-      // Error handled by mutation's onError
-    }
-  };
-
-  // Bulk confirm for selected (admin only)
-  const handleBulkConfirm = () => {
-    const confirmableIds = Array.from(selectedIds).filter((id) => {
+  const confirmableSelectedIds = React.useMemo(() => {
+    return Array.from(selectedIds).filter((id) => {
       const o = filteredOrders.find((x) => x.id === id);
       if (!o) return false;
       const remaining = getDeliveryRemainingQty(o);
       return remaining <= 0 && !o.warehouse_confirmed_at;
     });
-    if (confirmableIds.length === 0) return;
-    handleConfirmWarehouse(confirmableIds);
-    setSelectedIds(new Set());
+  }, [selectedIds, filteredOrders]);
+
+  const handleConfirmWarehouse = async (orderIds: string[]) => {
+    try {
+      await confirmWarehouseMutation.mutateAsync(expandGroupedIds(orderIds));
+      return true;
+    } catch {
+      // Error handled by mutation's onError
+      return false;
+    }
+  };
+
+  // Bulk confirm for selected (admin only)
+  const handleBulkConfirm = async () => {
+    if (confirmableSelectedIds.length === 0) {
+      toast.error('Chỉ có thể xác nhận các đơn đã phân xe đủ (Còn lại = 0)');
+      return;
+    }
+    const skippedCount = selectedIds.size - confirmableSelectedIds.length;
+    const ok = await handleConfirmWarehouse(confirmableSelectedIds);
+    if (!ok) return;
+
+    const confirmedSet = new Set(confirmableSelectedIds);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      confirmedSet.forEach((id) => next.delete(id));
+      return next;
+    });
+
+    if (skippedCount > 0) {
+      toast(`Còn ${skippedCount} đơn chưa phân xe đủ (Còn lại > 0) chưa thể xác nhận`);
+    }
   };
 
   // ---------------------------------------------------------------------------
@@ -1135,7 +1156,7 @@ const WarehousesPage: React.FC<{ direction?: import('../../types').GroceryDirect
                 className="flex-1 md:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl text-[12px] md:text-[13px] font-bold bg-green-600 text-white hover:bg-green-700 transition-all shadow-sm disabled:opacity-50"
               >
                 <Check size={14} strokeWidth={2.5} />
-                Xác nhận
+                Xác nhận ({confirmableSelectedIds.length})
               </button>
             </div>
             <button

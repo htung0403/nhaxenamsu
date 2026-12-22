@@ -85,6 +85,30 @@ describe('groupDeliveryOrdersForView', () => {
     expect(grouped.map((order) => order.source_order_ids)).toEqual([['order-1'], ['order-2']]);
   });
 
+  it('keeps reverse orders pending separately until they are confirmed', () => {
+    const orders = ['pending-1', 'pending-2', 'confirmed'].map((id) => makeOrder({
+      id,
+      status: id === 'confirmed' ? 'can_giao' : 'hang_o_sg',
+      import_orders: {
+        order_code: id,
+        sender_name: 'Sender',
+        receiver_name: 'Receiver SG',
+        is_return_to_sg: true,
+        payment_status: 'unpaid',
+      },
+    }));
+
+    const grouped = groupDeliveryOrdersForView(orders);
+
+    expect(grouped).toHaveLength(3);
+    expect(grouped.map((order) => order.status)).toEqual(['hang_o_sg', 'hang_o_sg', 'can_giao']);
+    expect(grouped.map((order) => order.source_order_ids)).toEqual([['pending-1'], ['pending-2'], ['confirmed']]);
+
+    const confirmed = groupDeliveryOrdersForView(orders.map((order) => ({ ...order, status: 'can_giao' })));
+    expect(confirmed).toHaveLength(1);
+    expect(confirmed[0].source_order_ids).toEqual(['pending-1', 'pending-2', 'confirmed']);
+  });
+
   it('still merges same receiver and package orders when SG freight is paid', () => {
     const grouped = groupDeliveryOrdersForView([
       makeOrder({
